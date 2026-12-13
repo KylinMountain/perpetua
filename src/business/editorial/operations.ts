@@ -108,7 +108,7 @@ function reviewOutputFailure(raw: string | undefined, receipt: ReturnType<typeof
 const reviewerRateLimited = 'DSH 限流，本轮审稿已结束，未生成可用审稿报告。现稿保留；不会自动重审或上传。';
 const writerImageRejected = 'DSH 图片输入被拒，本轮已结束。已有文件保留，核对完整成稿后可交独立审稿；不会自动重写。';
 const reviewerImageRejected = 'DSH 审稿图片输入被拒，本轮已结束；稿件已保留，不会自动重跑或上传。';
-export const selfCheckedDraft = '运营部核对了上一轮，已收到对应原生会话的结束证据。';
+export const selfCheckedDraft = '内容创作部核对了上一轮，已收到对应原生会话的结束证据。';
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; explicitlyChosenReviewer?: () => WriterAgent['kind']|undefined; workspaces?: WorkspaceRegistry;
@@ -877,12 +877,12 @@ export class Operations {
         { material: string; employeeId: string; snapshot: string | null } | undefined;
   }
 
-  /** How the department's work is labelled in the DSH app: the project's workspace is 「运营部·<project>」, like the
+  /** How the department's work is labelled in the DSH app: the project's workspace is 「内容创作部·<project>」, like the
    * lab's 「实验室」, and each new session is titled by what it does. Other agents have no such labels. */
   private desktopLabels(projectId: string, title: string) {
     const project = this.db.prepare('SELECT title FROM projects WHERE owner_id=? AND id=?').get(this.ownerId, projectId) as { title?: string } | undefined;
     const text = title.replace(/\s+/g, ' ').trim();
-    return { workspaceTitle: '运营部·' + (project?.title || projectId), disambiguateWorkspaceTitle: true, title: text.length > 34 ? text.slice(0, 34) + '…' : text };
+    return { workspaceTitle: '内容创作部·' + (project?.title || projectId), disambiguateWorkspaceTitle: true, title: text.length > 34 ? text.slice(0, 34) + '…' : text };
   }
 
   private isCurrentDraftTurn(job: DraftJob, session: SessionRecord, use: SessionUse) {
@@ -1063,7 +1063,7 @@ export class Operations {
           continue;
         }
         if (left > 0) {
-          runningWhy ??= '上一轮还在 DSH 里跑，跑完运营部会接着走。';
+          runningWhy ??= '上一轮还在 DSH 里跑，跑完内容创作部会接着走。';
         } else {
           const requested = checkpointed.length ? await stopExact()
             : await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
@@ -1079,7 +1079,7 @@ export class Operations {
       return { stopped: true, why: '已确认原写稿回合退出；此稿已取消，不会继续。' };
     if (terminalFailure) return {stopped:false,terminalFailure,writerExitReconciled,why:this.draftFailureText(this.job(directiveId)?.stage ?? 'write',terminalFailure)};
     if (runningWhy) return { stopped: false, running: true, writerExitReconciled, why: runningWhy };
-    if (checkingDsh) return { stopped: false, checkingDsh: true, writerExitReconciled, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
+    if (checkingDsh) return { stopped: false, checkingDsh: true, writerExitReconciled, why: '暂时查不到 DSH 的会话状态，内容创作部仍在核对；确认空闲前不会重试。' };
     if (dshEnded) return { stopped: false, dshEnded: true, writerExitReconciled, reviewExitReconciled,
       why: writerExitWhy ?? 'DSH 上一轮已结束，结果尚未确认；不会自动重试。' };
     if (!unmatchedExit) return { stopped: true };
@@ -1566,7 +1566,7 @@ export class Operations {
       }
       // Recovery found no finished result. Keep the old directory and report who initiated the rewrite.
       const reason = initiator === 'department' ? 'automatic_write_recovery' : 'explicit_write_retry';
-      const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
+      const provenance = initiator === 'department' ? '内容创作部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
       const directory = retryDirectory(currentDirectory);
       // An attempt that left nothing behind is not worth keeping as a folder of its own; anything in it stays.
       const empty = (() => { try { return readdirSync(currentDirectory).length === 0; } catch { return false; } })();
@@ -3626,7 +3626,7 @@ export class Operations {
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'review_failed', detail: String((error as Error).message ?? error).slice(0, 500) }),
           this.now(), this.ownerId, reviewId);
-      return this.block(job, '独立审稿没有确认结束；稿件已保留。接着走时运营部先自己核对上一轮审稿停没停，再重新审稿，不会重写或上传。');
+      return this.block(job, '独立审稿没有确认结束；稿件已保留。接着走时内容创作部先自己核对上一轮审稿停没停，再重新审稿，不会重写或上传。');
     } finally { releaseQuota?.(); }
     // Once the receipt is verified, failures delivering its report must not erase it or invoke an agent again.
     this.governance.departmentTransaction(() => {

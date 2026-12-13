@@ -201,7 +201,7 @@ ${statusRule}
 ${context ? '\n' + contextNotes(scope, context) : ''}`;
 }
 
-/** Multica's issue statuses: the mapping lives in issue-status.ts, shared with 运营部 and 实验室. */
+/** Multica's issue statuses: the mapping lives in issue-status.ts, shared with 内容创作部 and 实验室. */
 export { engineeringIssueStatus as issueStatus, issueStatusLabels, type IssueStatus } from '../../core/issue-status.js';
 
 // The agent decides, as in Multica, whether it delivered (in_review) or cannot go on without something (blocked).
@@ -342,7 +342,7 @@ export class EngineeringDelivery {
       if (!this.prototypeParent(input,input.operationId)) return {status:'denied' as const,reason:'parent_exploration_not_current'};
       const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner,input.projectId);
+        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering') IN ('engineering','business')`).get(this.owner,input.projectId);
       if (!current) return { status:'denied' as const, reason:'project_not_active' };
       if (input.expectedProjectVersion!==undefined && Number(current.version)!==input.expectedProjectVersion)
         return {status:'denied' as const,reason:'project_version_conflict'};
@@ -597,7 +597,7 @@ export class EngineeringDelivery {
       const scope = parseScope(job.goal);
       const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
+        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering') IN ('engineering','business')`).get(this.owner, job.project_id);
       if (!current || !this.compatibleVersion(job,version,Number(current.version))) {
         this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。', 'system');
         return false;
@@ -628,7 +628,7 @@ export class EngineeringDelivery {
     if (this.db.prepare('SELECT cancel_requested_at FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner,job.report_id)?.cancel_requested_at != null) throw new Error('本委托已取消，停止后续执行');
     const project = this.db.prepare(`SELECT p.workspace,p.version FROM projects p LEFT JOIN project_department d
       ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
+      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering') IN ('engineering','business')`).get(this.owner, job.project_id);
     const scope = parseScope(job.goal);
     if (!project || (!scope.baseCommit && !job.requested_session && JSON.stringify(this.spec(job.project_id)) !== JSON.stringify(scope))
       || (phase === 'dispatch' && !this.compatibleVersion(job,job.project_version,Number(project.version)))) throw new Error('项目版本、研发目标或部门已变化');
@@ -989,10 +989,10 @@ export class EngineeringDelivery {
     if (receipt.status === 'denied') throw new Error(receipt.reason);
   }
 
-  /** The project is still the engineering department's: a ticket of a project handed to another department is left as it is. */
+  /** The project still takes engineering work: its own, or a product 运营部 runs. A ticket of a project handed elsewhere is left as it is. */
   private engineeringProject(projectId: string) {
     return Boolean(this.db.prepare(`SELECT 1 FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
-      WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`)
+      WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering') IN ('engineering','business')`)
       .get(this.owner, projectId));
   }
 
@@ -1106,7 +1106,7 @@ export class EngineeringDelivery {
   private currentVersion(projectId: string) {
     const row = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
       ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, projectId);
+      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering') IN ('engineering','business')`).get(this.owner, projectId);
     return row ? Number(row.version) : undefined;
   }
 

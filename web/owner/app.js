@@ -1,15 +1,16 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
+const names = { discussions:'战略委员会', secretary: '秘书', employees: '员工', dev: '研发部', ops: '内容创作', business: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
 };
-const departments = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
+const departments = { secretary: '秘书', engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
 // The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
 const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
 let ticketHistoryState;
-const memberRoles = { secretary: ['秘书', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
+const memberRoles = { secretary: ['秘书', 'secretary'], product: ['产品负责人', 'secretary'], business_lead: ['商业负责人', 'secretary'],
+  product_operator: ['产品运营', 'business'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
   editor: ['内容编辑', 'operations'], reviewer: ['内容审稿人', 'operations'], channel_operator: ['渠道运营', 'operations'], researcher: ['研究／探索员', 'lab'] };
 const memberStatuses = { active: '在岗', suspended: '已停用', retired: '已离职' };
 const directives = { choose: '选择方案', continue: '继续推进', pause: '暂停', stop: '不再推进', handover: '转交部门' };
@@ -17,6 +18,26 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  discussion_target_changed:'接收项目或授权已变化，请刷新后重新确认。',
+  discussion_ticket_conflict:'这轮讨论已生成此类工单，请查看已关联的工单。',
+  design_discussion_only:'讨论不能直接执行任务，请确认后转为工单。',
+  workshop_round_limit:'公开回应轮次已用完，请收尾或在纪要后继续讨论。',
+  plan_changed:'方案已有新版或尚未通过复核，请刷新后核对。',
+  lesson_changed:'这条经验已变化，请刷新后核对。',
+  design_invalid_seat:'只能点名本场的讨论者。',
+  design_dispatch_failed:'未能登记工单，请核对接收项目和负责人。',
+  design_duplicate_member:'参会人不能重复。',
+  design_member_unavailable:'参会人已不可用，请重新选人。',
+  design_member_changed:'参会人或使用的工具有变化，请重新打开并选择。',
+  design_no_executor:'需要在团队中指定可接单的研发工程师。',
+  design_changed:'方案或项目状态已变化，请刷新后核对。',
+  design_project_unavailable:'项目未启用或负责人不可用，请核对项目状态。',
+  design_missing_engineer:'缺少可用的研发工程师，请在团队设置中指定。',
+  design_missing_editor:'缺少可用的内容编辑，请在团队设置中指定。',
+  design_missing_qa:'缺少独立 QA，请在团队设置中指定。',
+  design_missing_researcher:'缺少独立研究员，请在团队设置中指定。',
+  design_agent_unavailable:'参与者的执行工具不可用，请检查工具配置。',
+  design_source_conflict:'此请求已经登记，不能覆盖原问题。',
   draft_write_retry_state_changed: '稿单状态或材料已变化；没有提交重试。请核对当前状态。',
   idea_not_closable: '这项研究还在执行，或已经收尾。打开最新状态再看。',
   draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
@@ -97,7 +118,7 @@ const endpoints = [
   ['workspaces','项目目录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['voice', '语音', '/v1/voice'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['voice', '语音', '/v1/voice'], ['operations', '内容创作部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -505,8 +526,8 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab','article','topics','project'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'tickets' && ticketKeyPattern.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','project','tickets'].includes(root) || child) ? root : 'secretary';
-  return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
+    && (!child || (['employees','lab','article','topics','project','discussions'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'tickets' && ticketKeyPattern.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','project','tickets'].includes(root) || child) ? root : 'secretary';
+  return { page, roomId:page==='discussions'?child:undefined, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
     draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined, projectId: page === 'project' ? child : undefined,
     ticketKey: page === 'tickets' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
@@ -545,22 +566,38 @@ function render() {
   byId('page-title').dataset.page = page;
   renderRuntimeHealth();
   byId('page-subtitle').textContent = {
-    employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
+    discussions:'', employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
+    ops: '本月收益与目标暂无数据', business: '让上线的产品一直有人管', lab: '想法先在这里试，靠谱了再交给研发部或内容创作部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
     if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'tickets', board: 'tickets', history: 'tickets' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
-    + inbox.pendingOwnerMessages.filter(message => message.proposal).length : 0));
+  const sample = inbox?.decisionPreview?.[0];
+  const previewLink = byId('preview-project-link');
+  const isolated = Boolean(sample && (page === 'secretary' || (page === 'project' && selectRoute().projectId === sample.project)));
+  byId('workspace').classList.toggle('sample-room',isolated);
+  byId('preview-label').hidden = previewLink.hidden = !isolated;
+  if (isolated) {
+    previewLink.href = '#/project/' + encodeURIComponent(sample.project);
+    previewLink.textContent = projectName(sample.project);
+    if (page === 'project') {
+      document.querySelector('.sidebar a[href="#/dev"]').removeAttribute('aria-current');
+      previewLink.setAttribute('aria-current','page');
+    }
+    byId('page-subtitle').textContent = '隔离演示 · 仅使用示例数据';
+  } else previewLink.removeAttribute('href');
+  count('secretary', waitingCount());
+  byId('decision-open').hidden = page !== 'secretary' || !(waitingCount() || inbox?.decisionPreview?.length);
+  byId('decision-open').textContent = waitingCount() ? '待你决定 · ' + waitingCount() : '方案进展';
   const engineering = projects().filter(project => (!project.departmentStatus?.department || project.departmentStatus.department === 'engineering')
     && !leftBehindProject(project));
   const activeDevelopment = engineering.filter(project => project.state === 'active');
   count('dev', activeDevelopment.length);
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
+  renderLedger();
   if (page === 'secretary') renderSecretary(active);
   // Replies are read wherever he is in the app, and their arrival is watched for while reading is on.
   else if (readAloud.on) pollSecretary();
@@ -571,11 +608,17 @@ function render() {
     renderDevelopment(engineering, activeDevelopment);
   }
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
+  if (page === 'business') renderBusiness();
   if (page === 'lab') renderLab(ideas ?? []);
   count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
   if (page === 'article') renderArticle(selectRoute().draftId);
   else articleLifecycle = null;
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
+  Roundtable.roster(inbox?.designRoster?.people ?? []);
+  byId('discussion-nav').hidden=!inbox?.designRoster;
+  if(page==='discussions' && inbox?.designRoster) renderDiscussion(selectRoute().roomId);
+  else discussionView=undefined;
+  if (page !== 'project') timelineRequest = undefined;
   if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'tickets') renderTicket(selectRoute().ticketKey);
   if (page === 'board') renderBoard(); else loadBoard();
@@ -600,7 +643,7 @@ const issueNotes = { offered: '等你批准', awaiting_resource: '等额度', aw
   draining: '正在停', unknown_start: '启动不明，需确认已停' };
 const jobStates = Object.fromEntries([...Object.entries(issueStatusOf).map(([state, status]) =>
   [state, status + (issueNotes[state] ? ' · ' + issueNotes[state] : '')]), ['closed', '已搁置']]);
-// 运营部 drafts and 实验室 ideas carry the same statuses from the daemon: the English label, then the department's step.
+// 内容创作部 drafts and 实验室 ideas carry the same statuses from the daemon: the English label, then the department's step.
 const statusTiers = { in_review: 'needs', blocked: 'needs', todo: 'working', in_progress: 'working', backlog: 'parked', done: 'done', cancelled: 'done' };
 function statusTier(item) { return statusTiers[item?.status] ?? 'working'; }
 function statusChip(item) {
@@ -620,6 +663,63 @@ function availablePeople(role) { return (snapshot.team?.employees ?? []).filter(
 // "研发工程师 · 研发工程师" says nothing twice: the role is shown only when the name is not already the role.
 function roleBesideName(person) { const roles = rolesText(person); return roles === person.name ? '' : roles; }
 function rolesText(person) { return (person.roles?.length ? person.roles : person.role ? [person.role] : []).map(role => memberRoles[role]?.[0] || role).join('、') || '待明确岗位'; }
+// 运营部: launched products that must keep being run, whoever's attention has moved on.
+function renderBusiness() {
+  renderDepartmentTeam('business-team', 'business');
+  const mine = projects().filter(project => project.departmentStatus?.department === 'business');
+  const ledger = snapshot.inbox?.ledger;
+  fill('business-products', mine.map(project => {
+    const row = node('div', undefined, 'member-row');
+    const link = node('a', project.title); link.href = '#/project/' + encodeURIComponent(project.id);
+    const used = ledger?.rows.find(r => r.project === project.id);
+    row.append(link, node('span', [project.state === 'active' ? '运营中' : '未启用',
+      used ? '近 7 天 ' + (used.commits ?? 0) + ' 次提交 · ' + used.calls + ' 次调用' : '近 7 天没有动静', '收入与用户 · 尚未接入'].join(' · '), 'muted'));
+    return row;
+  }), '还没有交给运营部的产品。');
+  const others = projects().filter(project => project.state !== 'draft' && project.departmentStatus?.department !== 'business');
+  const target = byId('business-handover');
+  if (!others.length) { target.replaceChildren(node('p', '先在研发部登记已上线的产品，再交给运营部。', 'muted')); return; }
+  const select = node('select'); select.setAttribute('aria-label', '要交给运营部的项目');
+  for (const project of others) select.append(new Option(project.title, project.id));
+  target.replaceChildren(select, button('交给运营部', () => {
+    const project = projects().find(item => item.id === select.value);
+    if (!project) return;
+    approve('把「' + project.title + '」交给运营部？之后由运营部盯可用性、用户和收入，原部门不再接新任务。', () =>
+      mutation('/v1/projects/' + encodeURIComponent(project.id) + '/directives', { version: 1, commandId: crypto.randomUUID(),
+        expectedVersion: project.version, directive: { kind: 'handover', payload: { department: 'business' } } }, '已交给运营部。'));
+  }));
+}
+
+// The business lead's weekly look at effort against return, on the secretary page.
+function renderLedger() {
+  const box = byId('business-ledger');
+  const ledger = snapshot.inbox?.ledger;
+  const lead = (snapshot.inbox?.designRoster?.people ?? []).find(p => p.roles?.includes('business_lead'));
+  box.hidden = !ledger;
+  if (!ledger) return;
+  const head = node('h2', '投入与回报 · 近 ' + ledger.days + ' 天');
+  const rows = node('div', undefined, 'ledger-rows');
+  for (const row of ledger.rows.slice(0, 6)) {
+    const line = node('div', undefined, 'ledger-row');
+    if (row.flag) line.dataset.flag = 'true';
+    const link = node('a', row.title); link.href = '#/project/' + encodeURIComponent(row.project);
+    const commits = row.counting ? '提交统计中' : row.commits == null ? '提交数读不到' : row.commits + ' 次提交' + (row.shared ? '（与 ' + row.shared + ' 个项目共用仓库）' : '');
+    line.append(link, node('small', [commits, row.tickets + ' 张工单', row.calls + ' 次调用', '回报 · 没有记录'].join(' · ')));
+    if (row.flag) line.append(node('small', row.flag, 'ledger-flag'));
+    rows.append(line);
+  }
+  if (!ledger.rows.length) rows.append(node('p', '这一周没有项目投入。', 'muted'));
+  const parts = [head, node('p', (lead?.name ?? '商业负责人') + '：本周 ' + ledger.totals.projects + ' 个项目、' + ledger.totals.commits + ' 次提交，没有一笔收入或用户记录。', 'muted'), rows];
+  for (const fresh of ledger.newProjects.slice(0, 3)) {
+    const ask = node('div', undefined, 'ledger-ask');
+    ask.append(node('strong', '新项目 · ' + fresh.title), node('p', '谁会用？他们现在怎么解决？会不会付钱？不写代码能不能先验证？'),
+      button('找' + (lead?.name ?? '商业负责人') + '聊聊', () => openDesign(fresh.project, undefined, 'idea',
+        { people: [], topic: '「' + fresh.title + '」谁会付钱？第一个客户从哪来？', source: undefined }), 'secondary small'));
+    parts.push(ask);
+  }
+  box.replaceChildren(...parts);
+}
+
 function renderDepartmentTeam(target, department) {
   fill(target, (snapshot.team?.employees ?? []).filter(person => person.department === department).map(person => {
     const row = node('div', undefined, 'member-row');
@@ -730,7 +830,7 @@ function renderTeam() {
     const row = node('div', undefined, 'entry');
     const open = jobs.filter(job => job.employeeId === person.id && !['backlog','in_review','done','closed','cancelled'].includes(job.state));
     row.append(employeeLink(person.id), node('p', [departments[person.department] || '待补档案', roleBesideName(person),
-      memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
+      personAgent(person), memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
     return row;
   }), '暂无员工。');
   byId('employee-detail').hidden = !selected;
@@ -738,7 +838,7 @@ function renderTeam() {
   if (!selected) return;
   byId('employee-title').textContent = selected.name || '待补档案';
   byId('employee-description').textContent = rolesText(selected) + ' · ' + (memberStatuses[selected.status] || '待补档案') + ' · '
-    + (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
+    + (selected.instructions || '尚未填写工作指令') + ' · 工具：' + (personAgent(selected,true) || '沿用部门设置');
   const personal=snapshot.workspaces?.personalSpaces?.find(item=>item.employeeId===selected.id);
   byId('employee-workspace-summary').replaceChildren(node('p',personal ? '个人空间 · '+personal.canonicalPath : '个人空间尚未登记。','muted'));
   const assignments = jobs.filter(job => job.employeeId === selected.id).map(teamJob);
@@ -1222,13 +1322,18 @@ function topicReportCard(report) {
 const isTopicReport = report => report.department === 'operations' && report.factKey?.startsWith('wechat-topics-');
 
 function reportCard(report) {
-  if (isTopicReport(report)) return topicReportCard(report);
+  if (isTopicReport(report)) {
+    const topic = topicReportCard(report);
+    if (report.state === 'open') topic.dataset.due = report.decision.expiresAt;
+    return topic;
+  }
   const subject = departments[report.department] + ' · ' + projectName(report.projectId);
   const card = entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
   card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
   const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
   if (work) card.append(employeeLink(work.employeeId));
   if (report.state === 'open') {
+    card.dataset.due = report.decision.expiresAt;
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
     for (const option of report.decision.options) {
@@ -1283,6 +1388,7 @@ const openDrafts = new Map();
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
+  card.dataset.due = item.expiresAt;
   // The Owner can read the exact draft here; approving or sending it back is said to the secretary.
   // Refreshes redraw the card, so an open draft and its text are remembered by publication.
   const key = item.projectId + '/' + item.publicationId + '/' + item.digest;
@@ -1455,7 +1561,7 @@ function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(pers
 function ownerTitle() { return snapshot.ownerTitle?.title || '老板'; }
 function secretaryName() {
   const people = snapshot.team?.employees ?? [];
-  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.department === 'secretary'))?.name || '秘书';
+  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.role === 'secretary'))?.name || '秘书';
 }
 // A choice names the report it answers; the report says which project it belongs to.
 function actionProject(action) {
@@ -2332,6 +2438,1291 @@ function pollSecretary(delay = 2000) {
 }
 byId('secretary-check-status').onclick = () => refresh();
 
+const subjectInfo = key => snapshot.inbox?.designRoster?.subjects?.[key] || {name:'比较方案',question:'有哪些明确选项和取舍？',seats:['product','experience','architecture']};
+const subjectKeys = () => [...Object.keys(snapshot.inbox?.designRoster?.subjects ?? {}),'compare'];
+const topicIcons = {
+  strategy:'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18ZM15.5 8.5l-2 5-5 2 2-5Z',
+  idea:'M9 18h6M10 21h4M9 15c0-3-4-3-4-7a7 7 0 0 1 14 0c0 4-4 4-4 7Z',
+  content:'M4 20h4L20 8l-4-4L4 16ZM13 7l4 4M4 5h6M4 9h3',
+  growth:'M3 18l6-7 4 4 8-10M14 5h7v7M3 21h18',
+  upkeep:'M14 6a5 5 0 0 0-6 7l-5 5 3 3 5-5a5 5 0 0 0 7-6l-4 3-3-3Z',
+  product:'M3 4h18v16H3ZM3 9h18M10 9v11',
+  compare:'M3 5h7v14H3ZM14 5h7v14h-7Z',
+};
+function topicIcon(key) {
+  const icon=node('span',undefined,'topic-mark');
+  icon.dataset.topic=key;
+  const ns='http://www.w3.org/2000/svg';
+  const svg=document.createElementNS(ns,'svg'), path=document.createElementNS(ns,'path');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+  path.setAttribute('d',topicIcons[key]||topicIcons.compare);
+  svg.append(path);icon.append(svg);
+  return icon;
+}
+const discussionUrl=row=>'#/discussions/'+encodeURIComponent(row.room);
+const meetingLink=(row,title)=>{
+  const link=node('a',title);
+  link.href=discussionUrl(row);return link;
+};
+function discussionList(rooms) {
+  const wrapper=node('div',undefined,'discussion-home');
+  wrapper.append(node('h2','想聊点什么？'),node('p','从一个念头开始，也可以围绕已有项目展开。','muted'));
+  const types=node('div',undefined,'discussion-types');
+  for(const key of subjectKeys()) {
+    const info=subjectInfo(key);
+    const tile=button('',()=>openDesign(undefined,undefined,key),'discussion-type');
+    tile.append(topicIcon(key),node('strong',info.name),node('small',info.question));
+    types.append(tile);
+  }
+  const eligible=snapshot.inbox.designRoster.people.filter(p=>p.kind).slice(0,5);
+  const roster=eligible.length>=2?eligible:[...eligible,undefined,undefined].slice(0,3);
+  const entry=node('div',undefined,'rt-welcome');
+  const start=i=>openDesign(undefined,undefined,'idea',i==null || !roster[i] ? undefined : {people:[roster[i]]});
+  const table=Roundtable.scene(roster,{pick:start});
+  const launch=button('＋  召集一场讨论',()=>start(),'rt-start');
+  table.wrap.append(launch);
+  entry.append(table.wrap,node('p','可邀请的同事 · 点击人物请他主持，或从下方选择话题。','rt-welcome-note'));
+  const due=rooms.filter(r=>r.reviewDue);
+  if(due.length){
+    const box=node('section',undefined,'ws-due-list');
+    box.append(node('h3','到期复盘 · '+due.length));
+    for(const row of due){const link=meetingLink(row,shortChoice(row.question,58));link.className='discussion-row';box.append(link);}
+    wrapper.append(box);
+  }
+  wrapper.append(entry,types,node('h3','最近讨论'));
+  if(!rooms.length) wrapper.append(node('p','开会后，发言回放和纪要会保存在这里。','muted'));
+  for(const row of [...rooms].sort((a,b)=>b.updated-a.updated)) {
+    const link=meetingLink(row);
+    link.className='discussion-row';
+    const info=node('span');
+    info.append(node('strong',shortChoice(row.question,58)),node('small',[row.project?projectName(row.project):'独立话题',...row.members].join(' · ')));
+    link.append(topicIcon(row.subject||'compare'),info,node('span',designStatus(row),'room-label'));
+    wrapper.append(link);
+  }
+  return wrapper;
+}
+const ticketKinds={
+  lab:{name:'调研',goal:'想验证什么？',criteria:'说明证据来源、主要发现、反例和仍不能确定的部分。',hint:'实验室会登记想法并启动调研，不自动开发原型。'},
+  engineering:{name:'研发实施',goal:'要实现什么？',criteria:'提交实现、验收结果、未覆盖的风险及回退方法。',hint:'确认后创建研发工单，进入工程执行队列。'},
+  operations:{name:'写稿',goal:'文章的角度和素材',criteria:'交付可供审阅的初稿，列明待核实的事实和来源。',hint:'内容创作部按原创稿件开单，不自动发布。'},
+};
+let conversion;
+function ticketDestinations(row) {
+  const entries=node('div',undefined,'meeting-links');
+  for(const item of row.linked??[]) {
+    const link=ticketLink(item.ticket,ticketKinds[item.kind].name+' · '+item.ticket+' ↗');
+    link.title=projectName(item.project);
+    entries.append(link);
+  }
+  return entries;
+}
+function ticketFromDiscussion(row) {
+  const group=node('div',undefined,'actions discussion-transfer');
+  const existing=new Set(row.linked.filter(t=>t.revision===row.revision).map(t=>t.kind));
+  if(existing.size<3 && !row.error) group.append(button('转为工单',()=>{
+    conversion=row;
+    const kinds=byId('convert-kind');
+    kinds.replaceChildren(...Object.entries(ticketKinds).filter(([kind])=>!existing.has(kind)).map(([kind,spec])=>new Option(spec.name,kind)));
+    const suggested=['content','growth'].includes(row.subject)?'operations':['upkeep','product'].includes(row.subject)?'engineering':'lab';
+    if(!existing.has(suggested)) kinds.value=suggested;
+    const minutes=row.rounds?.at(-1)?.minutes;
+    byId('convert-title').value=row.question.slice(0,160);
+    const brief=minutes ? [minutes.takeaway,...minutes.directions,...(minutes.unknowns.length?['待确认：'+minutes.unknowns.join('；')]:[]),minutes.next].join('\n')
+      : row.materials.at(-1);
+    byId('convert-brief').value=brief;
+    const briefSize=()=>{
+      const length=byId('convert-brief').value.length;
+      byId('brief-size').textContent=length>1700?'请精简工单说明，还需减少 '+(length-1700)+' 字':length+' / 1700';
+      byId('convert-brief').setCustomValidity(length>1700?'请先精简到 1700 字以内。':'');
+    };
+    byId('convert-brief').oninput=briefSize;
+    briefSize();
+    byId('convert-units').value='3';
+    const criteriaDrafts=new Map();
+    let priorKind;
+    kinds.onchange=()=>{
+      if(priorKind) criteriaDrafts.set(priorKind,byId('convert-criteria').value);
+      const kind=kinds.value,spec=ticketKinds[kind];
+      const menu=byId('convert-project');
+      const choices=projects().filter(p=>p.state==='active' && p.departmentStatus?.stoppedAt==null &&
+        (p.departmentStatus?.department || 'engineering')===kind);
+      menu.replaceChildren(new Option('请选择接收项目',''));
+      for(const project of choices) {
+        const option=new Option(project.title,project.id);
+        option.dataset.version=String(project.version);
+        menu.add(option);
+      }
+      if(choices.some(p=>p.id===row.project)) menu.value=row.project;
+      byId('convert-limit').hidden=kind!=='lab';
+      byId('convert-units').disabled=kind!=='lab';
+      byId('convert-purpose').textContent=spec.goal;
+      byId('convert-hint').textContent=spec.hint;
+      byId('convert-criteria').value=criteriaDrafts.get(kind)??spec.criteria;
+      priorKind=kind;
+      for(const tile of byId('convert-targets').children) tile.setAttribute('aria-pressed',String(tile.dataset.kind===kind));
+      byId('convert-error').textContent=choices.length?'':'还没有可接收此类工单的进行中项目。';
+      byId('convert-submit').disabled=!choices.length;
+    };
+    const targets=byId('convert-targets');
+    targets.replaceChildren(...[...kinds.options].map(option=>{
+      const kind=option.value;
+      const tile=button('',()=>{kinds.value=kind;kinds.onchange();},'transfer-tile');
+      tile.dataset.kind=kind;
+      tile.append(topicIcon(({lab:'idea',engineering:'product',operations:'content'})[kind]),
+        node('strong',option.textContent),node('small',({lab:'实验室',engineering:'研发部',operations:'内容创作部'})[kind]));
+      return tile;
+    }));
+    kinds.onchange();
+    byId('convert-dialog').showModal();
+  },''));
+  group.append(ticketDestinations(row));
+  return group;
+}
+byId('convert-close').onclick=()=>byId('convert-dialog').close();
+byId('convert-form').onsubmit=async event=>{
+  event.preventDefault();
+  const row=conversion,session=generation,submit=byId('convert-submit'),menu=byId('convert-project');
+  if(!row || submit.disabled || !menu.value) return;
+  const kind=byId('convert-kind').value;
+  const payload={room:row.room,version:row.version,revision:row.revision,kind,project:menu.value,
+    projectVersion:Number(menu.selectedOptions[0].dataset.version),title:byId('convert-title').value.trim(),
+    brief:byId('convert-brief').value.trim(),criteria:byId('convert-criteria').value.trim(),
+    ...(kind==='lab'?{units:Number(byId('convert-units').value)}:{}),confirmed:true};
+  submit.disabled=true;
+  try {
+    const response=await post('/v1/designs/tickets',payload);
+    if(session!==generation)return;
+    byId('convert-dialog').close();
+    notice('已登记'+ticketKinds[kind].name+'工单 '+response.ticket);
+    await refreshTask;
+    if(session===generation)await refresh();
+  }catch(error){if(session===generation)byId('convert-error').textContent=error.message;}
+  finally{submit.disabled=false;}
+};
+function roundNotes(row,round) {
+  const group=node('section',undefined,'round-notes');
+  const {frame,voices,challenge,minutes}=round;
+  if(round.number>1)group.append(node('p','你补充了 · '+round.message,'round-input'));
+  if(minutes) {
+    const outcome=node('div',undefined,'thought-outcome');
+    outcome.append(node('small','目前的判断'),node('h3',minutes.takeaway));
+    group.append(outcome);
+  }
+  if(frame){
+    const goal=node('details',undefined,'thought-frame');
+    goal.dataset.key=row.room+'-frame-'+round.number;
+    goal.append(node('summary','最初的问题和假设'),node('p',row.request),node('p',frame.goal));
+    for(const item of frame.assumptions)goal.append(node('p','假设 · '+item));
+    group.append(goal);
+  }
+  const ideas=node('div',undefined,'thought-voices');
+  for(const [index,person] of row.panel.entries()){
+    const voice=voices.find(v=>v.seat===index)?.value;
+    const cell=node('article',undefined,'thought-person');
+    const title=node('header'),label=node('div');
+    label.append(node('strong',person.name),node('small',(index===0?'主持 · ':'')+person.perspective+' · '+agents[person.kind]));
+    title.append(seatBadge(person,index),label);
+    cell.append(title,node('p',index===0 ? frame?.goal || '正在梳理问题…' : voice?.insight || '等待独立观点'));
+    if(voice){
+      const detail=node('details');
+      detail.dataset.key=row.room+'-voice-'+round.number+'-'+index;
+      detail.append(node('summary','理由与追问'),node('p',voice.reason),node('p',voice.question));
+      cell.append(detail);
+    }
+    ideas.append(cell);
+  }
+  const recap=node('details',undefined,'rt-recap');
+  recap.dataset.key=row.room+'-speeches-'+round.number;
+  recap.append(node('summary','查看每个人的发言与追问'),ideas);
+  group.append(recap);
+  if(challenge){
+    const tension=node('div',undefined,'thought-tension');
+    tension.append(node('strong','换个角度看 · '+row.panel[1].name),node('p',challenge.tension),node('p',challenge.alternative,'muted'));
+    recap.append(tension);
+  }
+  if(minutes){
+    const columns=node('div',undefined,'thought-columns');
+    for(const [title,values] of [['可探索的方向',minutes.directions],['还不确定',minutes.unknowns]]){
+      if(!values.length)continue;
+      const col=node('div'),list=node('ul');
+      for(const value of values)list.append(node('li',value));
+      col.append(node('strong',title),list);columns.append(col);
+    }
+    group.append(columns,node('p','下一步建议 · '+minutes.next,'thought-next'));
+  }
+  return group;
+}
+function openRoom(row) {
+  if(row.workshop) return workshopRoom(row);
+  const card=node('article',undefined,'open-room');
+  const header=node('div',undefined,'proposal-heading');
+  header.append(node('small',subjectInfo(row.subject).name+' · '+(row.project?projectName(row.project):'独立话题')+' · 第 '+row.roundCount+' 轮'),
+    node('span',designStatus(row),'proposal-phase'));
+  const round=row.rounds.at(-1);
+  header.lastChild.dataset.phase=row.stage;
+  card.append(header,node('h2',shortChoice(row.question,110)));
+  card.append(Roundtable.discussion(row,round));
+  if(row.stage==='concluded' && !row.error) card.append(ticketFromDiscussion(row));
+  card.append(roundNotes(row,round));
+  if(row.error)card.append(node('p',designProblems[row.error],'proposal-rejection'));
+  if(row.stage==='concluded' && !row.error){
+    const form=node('form',undefined,'followup-form'),field=node('textarea');
+    field.rows=2;field.placeholder='补充一个细节，或问一个新问题…';field.maxLength=1200;field.required=true;
+    field.setAttribute('aria-label','继续讨论');
+    for(const q of round.minutes.questions) form.append(button(q,()=>{field.value=q;field.focus();},'secondary small'));
+    const send=node('button','继续讨论');send.type='submit';
+    form.append(field,send,node('small','本轮最多 '+(row.panel.length+2)+' 次调用','muted'));
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      if(!field.value.trim() || send.disabled)return;
+      send.disabled=true;
+      try {await mutation('/v1/designs/actions',{kind:'followup',room:row.room,version:row.version,message:field.value.trim()},'已交给原班成员继续讨论。');}
+      catch(err){notice(err.message,true);}
+      finally{send.disabled=false;}
+    };
+    card.append(form);
+  }else card.append(ticketDestinations(row));
+  if(row.rounds.length>1) {
+    const history=node('details',undefined,'rounds-history');
+    history.dataset.key=row.room+'-history';
+    history.append(node('summary','之前的讨论 · '+(row.rounds.length-1)+' 轮'));
+    for(const past of row.rounds.slice(0,-1).reverse()) history.append(node('h3','第 '+past.number+' 轮'),roundNotes(row,past));
+    card.append(history);
+  }
+  const controls=node('div',undefined,'actions');
+  const act=kind=>post('/v1/designs/actions',{kind,room:row.room,version:row.version});
+  if(!row.active && ['budget','invalid','failed','quota','expired'].includes(row.error))
+    controls.append(button('继续本轮',()=>approve(row.remaining?'继续本轮讨论，期限延长至 24 小时后？':'增加 8 次调用并继续本轮？',()=>act('resume'))));
+  if(row.stage!=='cancelled') {
+    if(!row.active) controls.append(button('调整话题或人员',()=>openDesign(row.project,row,row.subject)));
+    controls.append(button('结束讨论',()=>approve('结束讨论并保留记录？已转出的工单不受影响。',()=>act('cancel'))));
+  }
+  card.append(controls);
+  return card;
+}
+// Workshop v2: one shared floor, a whiteboard and separate detailed plans.
+// Model text and names are always text nodes. Only the owner's own words are sent back.
+let workshopPane='table';
+const seatName=(row,i)=>row.panel[i]?.name ?? '成员';
+const seatNames=(row,list)=>list.map(i=>seatName(row,i)).join('、');
+function workshopRecord(row,round) {
+  const list=node('ol',undefined,'ws-record');
+  const anchors=new Map();
+  round.record.forEach((entry,index)=>{
+    const item=node('li');
+    item.id='ws-'+row.room.slice(0,8)+'-'+round.number+'-'+index;
+    const who=entry.seat!=null?seatName(row,entry.seat):'你';
+    let label,text,extra;
+    if(entry.kind==='frame') [label,text,extra]=['开场',entry.value.goal,entry.value.assumptions.join(' · ')];
+    else if(entry.kind==='voice') [label,text,extra]=['独立观点',entry.value.insight,entry.value.reason+'\n'+entry.value.question];
+    else if(entry.kind==='facilitate') [label,text,extra]=[entry.value.action==='call'?'请 '+seatNames(row,entry.value.seats)+' 回应':entry.value.action==='ask'?'问你':'准备收尾',
+      entry.value.question,entry.value.reason];
+    else if(entry.kind==='reply') [label,text,extra]=[(entry.value.pass?'无新增':'公开回应')+' · 第 '+entry.round+' 轮',entry.value.pass?entry.value.reason:entry.value.point,entry.value.pass?'':entry.value.reason];
+    else if(entry.kind==='summary') [label,text,extra]=['本轮小结',entry.value.takeaway,entry.value.next];
+    else if(entry.kind==='called') [label,text]=['点名 '+seatNames(row,entry.seats)+' · 第 '+entry.round+' 轮',entry.message||'请回应目前的讨论'];
+    else [label,text]=[{note:'插话',call:'点名（未生效）',wrap:'要求收尾'}[entry.note],entry.message||(entry.note==='wrap'?'请整理纪要':'')];
+    item.dataset.kind=entry.kind;
+    const head=node('div',undefined,'ws-who');
+    head.append(node('strong',who),node('small',label));
+    item.append(head,node('p',text));
+    if(extra) item.append(node('p',extra,'muted'));
+    if(entry.kind==='reply' && entry.value.to.length) {
+      const refs=node('div',undefined,'ws-refs');
+      for(const seat of entry.value.to) {
+        const target=seat===entry.seat?undefined:anchors.get(seat);
+        if(!target) continue;
+        refs.append(button('↩ '+seatName(row,seat)+' 的原话',()=>{
+          const el=document.getElementById(target);
+          el?.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
+          el?.classList.add('ws-flash');setTimeout(()=>el?.classList.remove('ws-flash'),1200);
+        },'link small'));
+      }
+      item.append(refs);
+    }
+    if(entry.seat!=null) anchors.set(entry.seat,item.id);
+    list.append(item);
+  });
+  return list;
+}
+function workshopBoard(row,round) {
+  const box=node('section',undefined,'ws-board');
+  const last=[...round.record].reverse().find(e=>(e.kind==='facilitate' && e.value.action==='call') || e.kind==='called');
+  const heading=node('div',undefined,'ws-board-head');
+  heading.append(node('strong','白板'),node('small',(row.workshop.used?'第 '+row.workshop.used+' / '+row.workshop.max+' 轮':'独立发言')+
+    (last?' · 获邀 '+seatNames(row,last.kind==='called'?last.seats:last.value.seats):'')));
+  box.append(heading);
+  const board=round.board;
+  if(!board) { box.append(node('p','独立发言收齐后，主持人会在这里梳理。','muted')); return box; }
+  for(const [key,title] of [['agreed','已有共识'],['split','仍有分歧'],['verify','待查证']]) {
+    const zone=node('div',undefined,'ws-zone');
+    zone.dataset.zone=key;
+    zone.append(node('small',title));
+    if(!board[key].length) zone.append(node('p','—','muted'));
+    else { const ul=node('ul'); for(const v of board[key]) ul.append(node('li',v)); zone.append(ul); }
+    box.append(zone);
+  }
+  const next=node('div',undefined,'ws-zone');
+  next.dataset.zone='next';
+  next.append(node('small','下一问'),node('p',board.next));
+  box.append(next,node('p','主持人整理，不代表你的决定。','ws-board-note'));
+  return box;
+}
+// Clear the field before the refresh re-renders it, and put the words back if the send fails.
+async function sendClearing(field,send) {
+  const text=field.value;
+  field.value='';
+  try { await send(text); } catch(err) { field.value=text; notice(err.message,true); }
+}
+function workshopLive(row) {
+  const live=node('form',undefined,'ws-live');
+  const floor=row.workshop;
+  if(row.stage==='clarify') {
+    const ask=node('div',undefined,'ws-ask');
+    ask.append(node('small',seatName(row,0)+' 问你'),node('strong',floor.ask||''));
+    live.append(ask);
+  }
+  const field=node('textarea');
+  field.rows=2;field.maxLength=1200;field.name='ws-note';
+  field.placeholder=row.stage==='clarify'?'回答主持人，或点名请人继续':'补充约束或新信息，下一位发言时读到';
+  field.setAttribute('aria-label','插话');
+  const picks=new Set();
+  const seats=node('div',undefined,'ws-seats');
+  seats.setAttribute('role','group');seats.setAttribute('aria-label','点名');
+  row.panel.forEach((person,i)=>{
+    if(!i)return;
+    const chip=button(person.name,()=>{
+      if(picks.has(i))picks.delete(i); else if(picks.size<2)picks.add(i);
+      for(const b of seats.children)b.setAttribute('aria-pressed',String(picks.has(Number(b.dataset.seat))));
+      callButton.disabled=!picks.size || floor.used>=floor.max;
+    },'chip');
+    chip.dataset.seat=i;chip.setAttribute('aria-pressed','false');
+    seats.append(chip);
+  });
+  const say=(kind,extra)=>{
+    const payload={kind,room:row.room,...extra};
+    const source=stableRequestId(live,payload,'note');
+    const send=()=>mutation('/v1/designs/actions',{...payload,source},kind==='wrap'?'已请主持人收尾。':kind==='call'?'已点名。':'已加入讨论记录。')
+      .then(()=>{delete live.dataset.notePayload;});
+    return kind==='wrap' ? send().catch(err=>notice(err.message,true)) : sendClearing(field,send);
+  };
+  const send=node('button',row.stage==='clarify'?'回答':'插话');send.type='submit';
+  const callButton=button('点名回应',()=>say('call',{seats:[...picks],message:field.value.trim()}),'secondary');
+  callButton.disabled=true;
+  live.onsubmit=e=>{e.preventDefault();if(field.value.trim())say('note',{message:field.value.trim()});};
+  const tools=node('div',undefined,'ws-tools');
+  tools.append(send,callButton,seats);
+  const meta=node('div',undefined,'ws-meta');
+  meta.append(node('small','公开回应 '+floor.used+'/'+floor.max+' 轮 · 剩余 '+row.remaining+' 次调用','muted'));
+  const act=kind=>mutation('/v1/designs/actions',{kind,room:row.room,version:row.version},kind==='pause'?'已暂停，进行中的发言会照常记录。':'继续讨论。').catch(err=>notice(err.message,true));
+  if(!row.error) meta.append(button(floor.paused?'继续':'暂停',()=>act(floor.paused?'continue':'pause'),'secondary small'));
+  meta.append(button('收尾',()=>say('wrap',{}),'secondary small'));
+  live.append(field,tools,meta);
+  return live;
+}
+function workshopMinutes(round,row) {
+  const group=node('section',undefined,'round-notes');
+  if(round.number>1)group.append(node('p','你补充了 · '+round.message,'round-input'));
+  const m=round.minutes;
+  if(!m) return group;
+  const outcome=node('div',undefined,'thought-outcome');
+  outcome.append(node('small','目前的判断'),node('h3',m.takeaway));
+  const columns=node('div',undefined,'thought-columns');
+  for(const [title,values] of [['可探索的方向',m.directions],['还不确定',m.unknowns]]){
+    if(!values.length)continue;
+    const col=node('div'),list=node('ul');
+    for(const value of values)list.append(node('li',value));
+    col.append(node('strong',title),list);columns.append(col);
+  }
+  group.append(outcome,columns,node('p','下一步建议 · '+m.next,'thought-next'));
+  if(m.business){
+    const money=node('div',undefined,'ws-business');
+    money.dataset.verdict=m.business.verdict;
+    money.append(node('strong','商业判断 · '+m.business.verdict),node('p','变现路径 · '+m.business.path),
+      node('p','第一个客户 · '+m.business.customer),node('p','最小验证成本 · '+m.business.cost));
+    group.append(money);
+  }
+  if(m.lessons?.length){
+    const lessons=node('div',undefined,'ws-lessons');
+    lessons.append(node('strong','建议记入的经验 · 在方案卡片里确认或作废'));
+    for(const l of m.lessons) lessons.append(node('p',(row?.panel[l.seat]?.name ?? '成员')+' · '+l.text));
+    group.append(lessons);
+  }
+  return group;
+}
+function downloadText(name,text) {
+  const link=node('a');
+  link.href=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'}));
+  link.download=name;
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+}
+const planStatus={working:'撰写或复核中',passed:'复核通过，待你确认',confirmed:'已确认',blocked:'复核未通过',failed:'未生成'};
+function planView(row,plan) {
+  const card=node('article',undefined,'ws-plan');
+  card.dataset.status=plan.status;
+  const kinds=snapshot.inbox.designRoster.plans ?? [];
+  const head=node('div',undefined,'proposal-heading');
+  head.append(node('small',(kinds.find(k=>k.id===plan.kind)?.name ?? plan.kind)+' · 复核 '+seatNames(row,plan.reviewers ?? [])+(plan.brief?' · '+shortChoice(plan.brief,40):'')),node('span',planStatus[plan.status],'proposal-phase'));
+  card.append(head);
+  if(!plan.versions.length) {
+    card.append(node('p',plan.status==='working'?seatName(row,0)+' 正在撰写…':'没有生成可用的版本。','muted'));
+    return card;
+  }
+  const picker=node('select');
+  picker.setAttribute('aria-label','方案版本');
+  for(const v of plan.versions) picker.append(new Option('第 '+v.number+' 版'+(v.passed?' · 通过':v.audits.length?' · 退回':''),String(v.number-1)));
+  const body=node('div');
+  const show=index=>{
+    const v=plan.versions[index];
+    const doc=node('div',undefined,'ws-doc');
+    doc.append(node('h3',v.plan.title),node('p',v.plan.goal),node('p','边界 · '+v.plan.scope,'muted'));
+    for(const [key,title] of [['tradeoffs','关键取舍'],['steps','具体步骤'],['risks','风险'],['validation','验证办法'],['open','未决问题'],['confirmed','已确认事项'],['basis','讨论依据']]) {
+      if(!v.plan[key].length)continue;
+      const list=node(key==='steps'?'ol':'ul');
+      for(const item of v.plan[key]) list.append(node('li',item));
+      doc.append(node('h4',title),list);
+    }
+    const audits=node('div',undefined,'ws-audits');
+    for(const a of v.audits) {
+      const item=node('div',undefined,'ws-audit');
+      item.dataset.accepted=String(a.accepted);
+      item.append(node('strong',seatName(row,a.seat)+(a.accepted?' · 通过':' · 退回')),node('p',a.reason));
+      for(const issue of a.issues) item.append(node('p','· '+issue,'muted'));
+      audits.append(item);
+    }
+    if(!v.audits.length && plan.status==='working') audits.append(node('p','等待 '+seatName(row,row.workshop.reviewer)+' 独立复核。','muted'));
+    body.replaceChildren(doc,audits);
+  };
+  picker.onchange=()=>show(Number(picker.value));
+  picker.value=String(plan.versions.length-1);
+  show(plan.versions.length-1);
+  const latest=plan.versions.at(-1);
+  const tools=node('div',undefined,'actions');
+  tools.append(picker);
+  if(plan.markdown) tools.append(button('导出 Markdown',()=>downloadText(latest.plan.title.replace(/[\\/:*?"<>|]/g,'_').slice(0,60)+'.md',plan.markdown),'secondary small'));
+  if(plan.status==='passed') tools.append(button('确认此版',()=>approve('确认第 '+latest.number+' 版方案？30 天后提醒复盘。确认不会启动执行。',
+    ()=>mutation('/v1/designs/actions',{kind:'confirmPlan',room:row.room,plan:plan.id,digest:latest.digest,review:30},'方案已确认，30 天后复盘。'))));
+  if(plan.confirmed && !plan.reviewed && !plan.reviewing) {
+    tools.append(node('small','复盘日 '+new Date(plan.reviewAt).toLocaleDateString(),plan.reviewDue?'ws-due':'muted'));
+    if(row.stage==='concluded' && !row.error) tools.append(button(plan.reviewDue?'开始复盘':'提前复盘',()=>approve('召集原班成员复盘这项决定？会读取当前项目记录，结论记入成员经验。',
+      ()=>mutation('/v1/designs/actions',{kind:'review',room:row.room,version:row.version,plan:plan.id},'已开始复盘。')),plan.reviewDue?'':'secondary small'));
+  }
+  if(plan.reviewing) tools.append(node('small','复盘中','muted'));
+  if(plan.outcome) card.append(node('p',(plan.reviewed?'复盘结论 · ':'上次复盘结论 · ')+plan.outcome,'thought-next'));
+  if(plan.lessons?.length) {
+    // Lessons are a model's judgment until the owner confirms them; voided ones are forgotten.
+    const box=node('div',undefined,'ws-lessons');
+    box.append(node('strong','复盘经验'));
+    for(const lesson of plan.lessons) {
+      const item=node('div',undefined,'ws-lesson');
+      item.dataset.state=lesson.state;
+      const who=row.panel.find(p=>p.id===lesson.employee)?.name ?? '成员';
+      item.append(node('p',who+' · '+(lesson.text ?? '已作废')),node('small',{pending:'未确认，只作参考',confirmed:'你已确认',void:'已作废，不再使用'}[lesson.state],'muted'));
+      const judge=verdict=>mutation('/v1/designs/actions',{kind:'lesson',room:row.room,employee:lesson.employee,memory:lesson.memory,verdict},
+        verdict==='confirm'?'已确认，记为可靠经验。':'已作废。').catch(err=>notice(err.message,true));
+      if(lesson.state==='pending') item.append(button('确认',()=>judge('confirm'),'secondary small'));
+      if(lesson.state!=='void') item.append(button('作废',()=>judge('void'),'secondary small'));
+      box.append(item);
+    }
+    card.append(box);
+  }
+  if(plan.confirmed && plan.confirmed!==latest.digest) tools.append(node('small','旧版曾确认，当前版需要重新确认','muted'));
+  card.append(tools,body);
+  for(const f of plan.feedback) card.append(node('p','你要求修改 · '+f.message,'round-input'));
+  if(['passed','blocked','confirmed'].includes(plan.status) && row.stage==='concluded' && !row.error && plan.revision===row.revision) {
+    const form=node('form',undefined,'followup-form'),field=node('textarea');
+    field.rows=2;field.maxLength=1200;field.required=true;field.name='plan-fix-'+plan.id;
+    field.placeholder='要改哪里？';field.setAttribute('aria-label','要求修改方案');
+    const send=node('button','要求修改','secondary');send.type='submit';
+    form.append(field,send,node('small','最多 '+row.workshop.planCalls+' 次调用','muted'));
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const payload={kind:'revisePlan',room:row.room,version:row.version,plan:plan.id,digest:latest.digest,message:field.value.trim()};
+      const source=stableRequestId(form,payload,'fix');
+      await sendClearing(field,()=>mutation('/v1/designs/actions',{...payload,source},'已请主持人修订。'));
+    };
+    card.append(form);
+  }
+  return card;
+}
+function workshopPlans(row) {
+  const box=node('section',undefined,'ws-plans');
+  box.append(node('h3','详细方案'));
+  const plans=[...(row.plans??[])].reverse();
+  const busy=plans.some(p=>p.status==='working');
+  const round=row.rounds.at(-1);
+  if(row.stage==='concluded' && round.minutes && !row.error && !busy) {
+    const kinds=snapshot.inbox.designRoster.plans ?? [];
+    const form=node('form',undefined,'ws-plan-form');
+    const kind=node('select');kind.setAttribute('aria-label','方案类型');
+    for(const k of kinds) kind.append(new Option(k.name,k.id));
+    kind.value=kinds.find(k=>k.subjects.includes(row.subject))?.id ?? kinds[0]?.id;
+    const hint=node('small','','muted');
+    const brief=node('textarea');brief.rows=2;brief.maxLength=1200;brief.name='plan-brief';
+    brief.setAttribute('aria-label','方案要求');
+    const second=node('input');second.type='checkbox';
+    const secondLabel=node('label',undefined,'ws-second');secondLabel.append(second,node('span','加一位复核'));
+    secondLabel.hidden=row.panel.length<3;
+    const describe=()=>{
+      const k=kinds.find(x=>x.id===kind.value);brief.placeholder='要求（可选）· '+(k?.hint??'');
+      second.checked=['rfc','roadmap'].includes(kind.value);count();
+    };
+    const count=()=>{const n=second.checked && row.panel.length>2?2:1;
+      hint.textContent='最多 '+(2+2*n)+' 次调用 · '+(n>1?'两位成员':seatName(row,row.workshop.reviewer))+' 独立复核 · 不会派工';};
+    kind.onchange=describe;second.onchange=count;describe();
+    const go=node('button','写详细方案');go.type='submit';
+    form.append(kind,brief,go,secondLabel,hint);
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const payload={kind:'plan',room:row.room,revision:row.revision,plan:kind.value,brief:brief.value.trim(),second:second.checked};
+      const source=stableRequestId(form,payload,'plan');
+      await sendClearing(brief,()=>mutation('/v1/designs/actions',{...payload,version:row.version,source},'已请主持人撰写方案。'));
+    };
+    box.append(form);
+  } else if(!plans.length) box.append(node('p','纪要完成后可以写详细方案。','muted'));
+  for(const plan of plans) box.append(planView(row,plan));
+  return box;
+}
+function followupForm(row,round,calls) {
+  const form=node('form',undefined,'followup-form'),field=node('textarea');
+  field.rows=2;field.placeholder='补充一个细节，或问一个新问题…';field.maxLength=1200;field.required=true;field.name='followup';
+  field.setAttribute('aria-label','继续讨论');
+  for(const q of round.minutes?.questions ?? []) form.append(button(q,()=>{field.value=q;field.focus();},'secondary small'));
+  const send=node('button','继续讨论');send.type='submit';
+  form.append(field,send,node('small','本轮最多 '+calls+' 次调用','muted'));
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    if(!field.value.trim() || send.disabled)return;
+    send.disabled=true;
+    const message=field.value.trim();
+    try {await sendClearing(field,()=>mutation('/v1/designs/actions',{kind:'followup',room:row.room,version:row.version,message},'已交给原班成员继续讨论。'));}
+    finally{send.disabled=false;}
+  };
+  return form;
+}
+function workshopRoom(row) {
+  const card=node('article',undefined,'open-room workshop');
+  const round=row.rounds.at(-1);
+  const header=node('div',undefined,'proposal-heading');
+  header.append(node('small',subjectInfo(row.subject).name+' · '+(row.project?projectName(row.project):'独立话题')+' · 第 '+row.roundCount+' 轮'),
+    node('span',row.workshop.paused&&!row.error?'已暂停':designStatus(row),'proposal-phase'));
+  header.lastChild.dataset.phase=row.stage;
+  card.append(header,node('h2',shortChoice(row.question,110)));
+  const tabs=node('div',undefined,'ws-tabs');
+  tabs.setAttribute('role','tablist');
+  const panes=node('div',undefined,'ws-panes');
+  panes.dataset.pane=workshopPane;
+  for(const [key,label] of [['table','圆桌'],['board','白板'],['plan','方案']]) {
+    const tab=button(label,()=>{
+      workshopPane=key;panes.dataset.pane=key;
+      for(const t of tabs.children)t.setAttribute('aria-selected',String(t.dataset.pane===key));
+    },'');
+    tab.setAttribute('role','tab');tab.dataset.pane=key;tab.setAttribute('aria-selected',String(key===workshopPane));
+    tabs.append(tab);
+  }
+  const table=node('section',undefined,'ws-pane');table.dataset.pane='table';
+  table.append(Roundtable.discussion(row,round));
+  if(round.minutes) table.append(workshopMinutes(round,row));
+  else if(round.number>1) table.append(node('p','你补充了 · '+round.message,'round-input'));
+  const running=!['concluded','cancelled'].includes(row.stage) && !planStage(row.stage);
+  if(running && !row.error) table.append(workshopLive(row));
+  if(row.error) table.append(node('p',designProblems[row.error],'proposal-rejection'));
+  const record=node('details',undefined,'ws-record-box');
+  record.dataset.key=row.room+'-record-'+round.number;
+  record.append(node('summary','完整记录 · '+round.record.length+' 条'),workshopRecord(row,round));
+  table.append(record);
+  const board=node('section',undefined,'ws-pane');board.dataset.pane='board';
+  board.append(workshopBoard(row,round));
+  const plan=node('section',undefined,'ws-pane');plan.dataset.pane='plan';
+  plan.append(workshopPlans(row));
+  panes.append(table,board,plan);
+  card.append(tabs,panes);
+  const after=node('section',undefined,'ws-after');
+  if(row.stage==='concluded' && !row.error) after.append(ticketFromDiscussion(row),followupForm(row,round,row.workshop.roundCalls));
+  else after.append(ticketDestinations(row));
+  if(row.rounds.length>1) {
+    const history=node('details',undefined,'rounds-history');
+    history.dataset.key=row.room+'-history';
+    history.append(node('summary','之前的讨论 · '+(row.rounds.length-1)+' 轮'));
+    for(const past of row.rounds.slice(0,-1).reverse()) {
+      const old=node('details');old.dataset.key=row.room+'-past-'+past.number;
+      old.append(node('summary','第 '+past.number+' 轮 · '+(past.minutes?.takeaway ?? '')),workshopMinutes(past,row),workshopRecord(row,past));
+      history.append(old);
+    }
+    after.append(history);
+  }
+  const controls=node('div',undefined,'actions');
+  const act=kind=>post('/v1/designs/actions',{kind,room:row.room,version:row.version});
+  if(!row.active && ['budget','invalid','failed','quota','expired'].includes(row.error))
+    controls.append(button('继续本轮',()=>approve(row.remaining?'继续本轮讨论，期限延长至 24 小时后？':'增加 8 次调用并继续本轮？',()=>act('resume'))));
+  if(row.stage!=='cancelled') {
+    if(!row.active) controls.append(button('调整话题或人员',()=>openDesign(row.project,row,row.subject)));
+    controls.append(button('结束讨论',()=>approve('结束讨论并保留记录？已转出的工单不受影响。',()=>act('cancel'))));
+  }
+  after.append(controls);
+  card.append(after);
+  return card;
+}
+const planStage=stage=>stage==='compose'||stage==='amend'||/^audit\d$/.test(stage);
+let discussionView;
+function renderDiscussion(room) {
+  const target=byId('discussion-content'),inbox=snapshot.inbox;
+  if(!room){
+    delete target.dataset.room;
+    discussionView=undefined;
+    target.replaceChildren(discussionList(inbox?.designs??[]));
+    return;
+  }
+  const status=inbox?.designs?.find(r=>r.room===room);
+  const key=JSON.stringify([room,status?.version,status?.error,status?.linked]);
+  if(discussionView?.key===key)return;
+  const view=discussionView={key};
+  const back=node('a','← 全部讨论','article-back');
+  back.href='#/discussions';
+  if(target.dataset.room!==room)target.replaceChildren(back,node('p','读取讨论中…'));
+  target.dataset.room=room;
+  request('/v1/designs?room='+encodeURIComponent(room)).then(({rooms})=>{
+    if(discussionView!==view)return;
+    const row=rooms[0];
+    if(!row)return target.replaceChildren(back,node('p','找不到这次讨论。'));
+    if(!row.error && !['concluded','decide','sent','ready','unresolved','cancelled','clarify'].includes(row.stage)){
+      const poll=async()=>{
+        if(discussionView!==view || !token || selectRoute().roomId!==room)return;
+        if(!document.hidden){
+          try {
+            const next=await request('/v1/designs?room='+encodeURIComponent(room));
+            if(discussionView!==view)return;
+            if(row.version!==next.rooms[0]?.version || row.error!==next.rooms[0]?.error) {
+              await refreshTask;
+              if(discussionView===view) await refresh();
+              if(discussionView!==view)return;
+            }
+          } catch { /* Keep the last receipt visible until the next successful read. */ }
+        }
+        if(discussionView===view)setTimeout(poll,2500);
+      };
+      setTimeout(poll,2500);
+    }
+    const expanded=new Set([...target.querySelectorAll('details[open]')].map(d=>d.dataset.key));
+    // Keep what the owner was typing across live refreshes.
+    const typed=new Map([...target.querySelectorAll('textarea')].map((t,i)=>[t.name||'#'+i,t.value]));
+    const card=row.subject?openRoom(row):workCard(row);
+    target.replaceChildren(back,card);
+    [...card.querySelectorAll('textarea')].forEach((t,i)=>{const v=typed.get(t.name||'#'+i);if(v)t.value=v;});
+    for(const details of card.querySelectorAll('details'))if(expanded.has(details.dataset.key))details.open=true;
+  }).catch(()=>{
+    if(discussionView!==view)return;
+    target.replaceChildren(back,button('读取失败，重新加载',()=>{discussionView=undefined;renderDiscussion(room);}));
+  });
+}
+
+const designSteps = {
+  frame:'梳理问题', voice1:'独立观点',voice2:'独立观点',voice3:'独立观点',voice4:'独立观点',
+  challenge:'交叉讨论',synthesize:'整理纪要',concluded:'已有纪要',
+  facilitate:'主持梳理',reply1:'公开回应',reply2:'公开回应',reply3:'公开回应',reply4:'公开回应',summary:'整理纪要',clarify:'等你回答',
+  compose:'撰写方案',audit1:'独立复核',audit2:'独立复核',audit3:'独立复核',audit4:'独立复核',amend:'修订方案',
+  draft:'负责人拟定方案', repair:'负责人修复阻塞', first:'独立初审', second:'独立初审', rebut:'核对分歧', fact:'核验事实',
+  resolve:'整理取舍', decide:'待你决定', revise:'负责人修订', checkA:'独立复核', checkB:'独立复核',
+  ready:'复核通过', authorized:'等待交接', sent:'已交接', cancelled:'已结束', unresolved:'证据不足',
+};
+const designProblems = {
+  changed:'项目权限、责任人或参与者已变化。请按当前范围重新发起。',
+  invalid:'回复格式或材料不符合要求。可重新请求本次评审。',
+  unknown:'执行结果尚未确认。为防止重复扣费，已停止自动重试。',
+  failed:'这一步没有完成。请检查执行工具或交接条件。',
+  session:'评审会话重复或缺少凭据，未采纳。',
+  expired:'已到截止时间，未自动通过。', budget:'已用完本轮调用次数，尚未完成。',
+  quota:'执行额度不足，恢复后可以继续。',
+};
+const designCards = () => [...(snapshot.inbox?.decisionPreview ?? []),
+  ...(snapshot.inbox?.designs ?? []).flatMap(row => row.decision ? [row.decision] : [])];
+let meetingSeats = [], meetingRoster, selectedSeat = 0;
+const seatTitles = ['主持人','讨论者 1','讨论者 2','讨论者 3','讨论者 4'];
+const shortChoice = (value,max=48) => {
+  const clean = value.replace(/^(?:选项\s*)?[01AB][.、：:\s]+/,'').trim();
+  if(clean.length<=max) return clean;
+  const sentence=clean.split(/[。；;]/)[0];
+  return sentence.length<=max ? sentence : clean.slice(0,max)+'…';
+};
+function seatBadge(person, index) {
+  const badge=node('span',person ? initial(person.name) : '+','seat-badge');
+  badge.dataset.seat=index;
+  badge.setAttribute('aria-hidden','true');
+  return badge;
+}
+function inviteAt(index,id) {
+  const {people}=meetingRoster;
+  if(!people.some(p=>p.id===id && p.kind))return;
+  const taken=meetingSeats.findIndex(s=>s.id===id);
+  if(taken===index)return;
+  if(taken>=0) meetingSeats[taken].id=meetingSeats[index].id;
+  meetingSeats[index].id=id;
+  for(const slot of meetingSeats) slot.auto=false;
+  const unfilled=meetingSeats.findIndex(s=>!s.id);
+  selectedSeat=unfilled<0?index:unfilled;
+  paintSeats();
+}
+function paintSeats() {
+  const {people,perspectives}=meetingRoster;
+  const names=meetingSeats.map(slot=>people.find(p=>p.id===slot.id));
+  const count=names.filter(Boolean).length;
+  const desk=byId('design-seats');
+  const pick=i=>{
+    selectedSeat=i;
+    paintSeats();
+    byId('design-seats').querySelectorAll('.rt-person')[i].focus({preventScroll:true});
+  };
+  const table=Roundtable.scene(names,{selected:selectedSeat,pick,drop:inviteAt});
+  table.buttons.forEach((b,i)=>{
+    b.classList.add('meeting-seat');
+    b.setAttribute('aria-label',seatTitles[i]+'，'+(names[i]?.name||'空位'));
+    if(names[i]) {
+      b.draggable=true;
+      b.ondragstart=event=>event.dataTransfer.setData('application/x-perpetua-seat',names[i].id);
+    }
+  });
+  desk.replaceChildren(table.wrap);
+  const active=meetingSeats[selectedSeat];
+  const label=names[selectedSeat]?.name||seatTitles[selectedSeat];
+  byId('rt-focus-title').textContent=label+' · '+(selectedSeat?'讨论者':'主持人');
+  const lenses=byId('rt-lenses');
+  const display=()=>{
+    byId('design-lens').textContent=perspectives.find(p=>p.id===active.focus).description;
+    for(const chip of lenses.children)chip.setAttribute('aria-pressed',String(chip.dataset.focus===active.focus));
+  };
+  lenses.replaceChildren(...perspectives.map(item=>{
+    const chip=button(item.name,()=>{active.focus=item.id;display();},'');
+    chip.dataset.focus=item.id;
+    chip.title=item.description;
+    return chip;
+  }));
+  display();
+  byId('design-count').textContent=count+' / '+meetingSeats.length;
+  byId('design-who').textContent=(names[selectedSeat]?'替换 '+label+'，或点其他人交换位置':'选择'+seatTitles[selectedSeat])+' · 也可以拖到座位上';
+  const list=byId('design-list');
+  list.replaceChildren(...people.map(person=>{
+    const taken=meetingSeats.findIndex(slot=>slot.id===person.id);
+    const item=button('',()=>{
+      inviteAt(selectedSeat,person.id);
+      list.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+    },'roster-member');
+    const swap=taken>=0 && taken!==selectedSeat && count===meetingSeats.length;
+    item.disabled=(taken>=0 && !swap) || !person.kind;
+    item.setAttribute('aria-label',swap?'与'+person.name+'交换席位':'邀请'+person.name+(taken>=0?'，已入会':''));
+    item.draggable=Boolean(person.kind);
+    item.ondragstart=event=>event.dataTransfer.setData('application/x-perpetua-seat',person.id);
+    item.title=item.getAttribute('aria-label');
+    const name=node('span');
+    const title=(person.roles??[]).map(r=>memberRoles[r]?.[0]).filter(Boolean)[0];
+    const tool=person.kind?agents[person.kind]+(person.standIn?' · 代 '+agents[person.standIn]:''):'工具不可用';
+    name.append(node('strong',person.name),node('small',[title,tool].filter(Boolean).join(' · ')));
+    const face=Roundtable.portrait(Roundtable.faceIndex(person));
+    face.classList.add('rt-mini');
+    item.append(face,name,node('span',swap?'⇄':taken>=0?'✓':person.kind?'+':'—','roster-sign'));
+    return item;
+  }));
+  const error=byId('design-error');
+  const comparison=byId('design-subject').value==='compare';
+  const shortage=people.filter(p=>p.kind).length<meetingSeats.length;
+  byId('seat-less').hidden=byId('seat-more').hidden=comparison;
+  byId('seat-less').disabled=meetingSeats.length<=2;
+  byId('seat-more').disabled=meetingSeats.length>=5 || meetingSeats.length>=people.filter(p=>p.kind).length;
+  byId('rt-rounds-field').hidden=comparison;
+  byId('meeting-limit').textContent=comparison?'最多 12 次调用 · 24 小时后暂停':'本轮最多 '+roundCalls(meetingSeats.length,Number(byId('design-rounds').value))+' 次调用 · 只讨论，不开单';
+  error.textContent=shortage?'可用成员不足，请减少人数或检查团队的工具设置。':'';
+  byId('design-confirm').disabled=count!==meetingSeats.length;
+}
+// Seat the default team out of the box: by the topic's role order first, then anyone else
+// who can take part. The secretary organises the meeting and is not seated by default.
+function castSeats(only) {
+  const {people}=meetingRoster;
+  const subject=byId('design-subject').value;
+  const order=subject==='compare'?['engineer','qa','researcher']:subjectInfo(subject).cast??[];
+  const taken=new Set(meetingSeats.map(s=>s.id).filter(Boolean));
+  const ready=people.filter(p=>p.kind && !taken.has(p.id) && !(p.roles??[]).every(r=>r==='secretary'));
+  const pool=[...order.flatMap(role=>ready.filter(p=>p.roles?.includes(role))),...ready];
+  meetingSeats.forEach((slot,i)=>{
+    if(slot.id || (only!==undefined && i!==only))return;
+    const next=pool.find(p=>!taken.has(p.id));
+    if(next){slot.id=next.id;slot.auto=true;taken.add(next.id);}
+  });
+}
+function startSeats(previous) {
+  meetingRoster=snapshot.inbox.designRoster;
+  selectedSeat=0;
+  const defaults=subjectInfo(byId('design-subject').value).seats;
+  meetingSeats=(previous?.panel.map((p,i)=>p.focus || defaults[i]) ?? defaults).map((fallback,i)=>{
+    const old=previous?.panel?.[i];
+    return {id:meetingRoster.people.find(p=>p.kind && p.id===old?.id)?.id,focus:old?.focus ?? fallback};
+  });
+  if(!previous)castSeats();
+  selectedSeat=Math.max(0,meetingSeats.findIndex(slot=>!slot.id));
+  paintSeats();
+}
+byId('seat-more').onclick=()=>{
+  if(meetingSeats.length>=5)return;
+  selectedSeat=meetingSeats.length;
+  const more=subjectInfo(byId('design-subject').value).more??[];
+  meetingSeats.push({focus:more[meetingSeats.length-3]??(meetingSeats.length===3?'risk':'operations')});
+  castSeats(meetingSeats.length-1);
+  paintSeats();
+};
+byId('seat-less').onclick=()=>{
+  if(meetingSeats.length<=2)return;
+  meetingSeats.splice(selectedSeat>0?selectedSeat:meetingSeats.length-1,1);
+  const unfilled=meetingSeats.findIndex(m=>!m.id);
+  selectedSeat=unfilled<0?Math.min(selectedSeat,meetingSeats.length-1):unfilled;
+  paintSeats();
+};
+function meetingOverview(row) {
+  const view=node('div',undefined,'meeting-overview');
+  const steps=[['拟案','draft','repair'],['讨论','first','second','rebut','fact','resolve','unresolved'],['取舍','decide'],['修订','revise'],['复核','checkA','checkB'],['结论','ready','authorized','sent']];
+  const at=steps.findIndex(([, ...stages])=>stages.includes(row.stage));
+  const progress=node('ol',undefined,'meeting-steps');
+  progress.setAttribute('aria-label','协商进度');
+  steps.forEach(([label],index)=>{
+    const step=node('li');
+    const skipped=index===2 && at>2 && !row.chosen;
+    const done=index<at || ['ready','sent'].includes(row.stage);
+    step.dataset.state=skipped?'skipped':done?'done':index===at?(row.error || row.rejection || row.stage==='unresolved'?'hold':'current'):'later';
+    if(index===at) step.setAttribute('aria-current','step');
+    step.append(node('span',skipped?'–':done?'✓':String(index+1)),node('small',skipped?'未上报':label));
+    progress.append(step);
+  });
+  if(at>=0) view.append(progress);
+  const compare=row.comparison;
+  const all=row.panel;
+  const room=Roundtable.discussion(row,{
+    frame:compare ? {goal:row.question,assumptions:compare.options} : undefined,
+    voices:(compare?.opinions??[]).map(op=>({seat:op.seat,value:{
+      insight:'我建议 '+(op.choice?'B':'A')+'。'+op.evidence,reason:op.blocker,question:''}})),
+    challenge:row.rejection && compare?.rejectedBy!=null?{seat:compare.rejectedBy,tension:row.rejection}:undefined,
+    minutes:row.stage==='ready'?{takeaway:shortChoice(row.materials.at(-1),100)}:undefined,
+  });
+  view.append(room);
+  if(!compare)return view;
+  const split=new Set(compare.opinions.map(o=>o.choice)).size>1;
+  const summary=node('div',undefined,'comparison-head');
+  summary.append(node('strong',compare.opinions.length<2?'备选方案':split?'意见有分歧':'两人都建议 '+(compare.opinions[0].choice?'B':'A')),
+    node('small',compare.opinions.length<2?'收齐后公开意见':'初审意见 · 非授权'));
+  view.append(summary);
+  const options=node('div',undefined,'meeting-options');
+  compare.options.forEach((value,index)=>{
+    const side=node('div',undefined,'meeting-option');
+    side.dataset.option=index;
+    const supporters=compare.opinions.filter(o=>o.choice===index);
+    const title=node('div',undefined,'option-caption');
+    title.append(node('b',index?'B':'A'),node('strong',shortChoice(value,44)));
+    side.append(title);
+    const full=node('details');
+    full.dataset.key=row.room+'-option-'+index;
+    full.append(node('summary','查看依据'),node('p',value));
+    if(compare.risks?.[index]) full.append(node('p','风险 · '+compare.risks[index]));
+    for(const op of supporters) {
+      const person=all[op.seat];
+      const line=node('div',undefined,'option-person');
+      line.append(seatBadge(person,op.seat),node('span',person.name));
+      side.append(line);
+      full.append(node('strong',person.name),node('p',op.evidence));
+      if(op.blocker) full.append(node('p','待解决 · '+op.blocker));
+    }
+    if(!supporters.length) side.append(node('small',compare.opinions.length?'暂无人建议':'独立审阅后显示','muted'));
+    side.append(full);
+    options.append(side);
+  });
+  view.append(options);
+  if(row.materials.length>1) {
+    const revisions=node('div',undefined,'review-strip');
+    row.materials.forEach((body,index)=>{
+      const changes=row.history.filter(h=>h.version===index+1);
+      const reject=changes.find(h=>h.kind==='reject');
+      const checks=changes.filter(h=>h.kind==='verify').length;
+      const label=reject?reject.actor+' 退回':checks===2?'两人通过':index===0?'初审':checks===1?'一人通过':'待复核';
+      const entry=node('details');
+      entry.dataset.key=row.room+'-revision-'+index;
+      entry.dataset.result=reject?'rejected':checks===2?'passed':'open';
+      const head=node('summary');
+      head.append(node('small','第 '+(index+1)+' 版'),node('strong',label));
+      entry.append(head);
+      const content=node('div',undefined,'review-text');
+      if(reject) content.append(node('strong',reject.detail));
+      content.append(node('p',body,'design-body'));
+      entry.append(content);
+      revisions.append(entry);
+    });
+    view.append(revisions);
+  }
+  if(row.rejection) {
+    const rejected=all[compare.rejectedBy];
+    const alert=node('div',undefined,'meeting-alert');
+    alert.append(node('strong',rejected?rejected.name+' 退回 · 待主笔修订':'上轮退回原因'),node('p',row.rejection));
+    view.append(alert);
+  }
+  return view;
+}
+
+let replacingDesign,invitationDraft;
+const roundCalls=(size,rounds)=>size+2+3*rounds;
+byId('design-rounds').onchange=()=>paintSeats();
+function openDesign(project,previous,key='idea',invite) {
+  const subject=byId('design-subject'),menu=byId('design-project'),field=byId('design-request');
+  replacingDesign=previous;
+  invitationDraft=invite?.source;
+  byId('design-rounds').value=String(previous?.workshop?.max ?? 3);
+  subject.value=previous?(previous.subject||'compare'):key;
+  const available=projects().filter(p=>p.state==='active' && p.departmentStatus?.stoppedAt==null);
+  menu.value=project||'';
+  const projectButton=byId('rt-link-project'),picker=byId('rt-project-picker'),search=byId('rt-project-search');
+  const setProject=id=>{
+    menu.value=id;
+    projectButton.textContent=id?'◈ '+projectName(id):'＋ 关联项目';
+    picker.hidden=true;
+  };
+  const results=()=>{
+    const matches=available.filter(p=>p.title.toLowerCase().includes(search.value.trim().toLowerCase()));
+    byId('rt-projects').replaceChildren(...[{id:'',title:'不关联项目'},...matches].map(item=>{
+      const b=button(item.title,()=>setProject(item.id),'');
+      b.setAttribute('aria-pressed',String(item.id===menu.value));
+      return b;
+    }));
+  };
+  projectButton.disabled=Boolean(previous);
+  setProject(menu.value);
+  projectButton.onclick=()=>{
+    picker.hidden=!picker.hidden;
+    if(!picker.hidden){search.value='';results();search.focus();}
+  };
+  search.oninput=results;
+  search.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();byId('rt-projects').querySelectorAll('button')[1]?.click();}};
+  const topics=byId('rt-subjects');
+  const describe=()=>{
+    field.placeholder=subjectInfo(subject.value).question;
+    field.minLength=subject.value==='compare'?5:1;
+    for(const btn of topics.children)btn.setAttribute('aria-pressed',String(btn.dataset.subject===subject.value));
+  };
+  topics.replaceChildren(...subjectKeys().map(k=>{
+    const btn=button(subjectInfo(k).name,()=>{
+      if(subject.value===k)return;
+      if(k==='compare' && meetingSeats.length>3 && meetingSeats.slice(3).some(s=>s.id)){
+        byId('design-error').textContent='比较方案限三位，请先移除多余席位。';
+        return;
+      }
+      subject.value=k;
+      describe();
+      const old=meetingSeats;
+      const defaults=subjectInfo(k).seats;
+      meetingSeats=Array.from({length:k==='compare'?3:old.length},(_,i)=>({id:old[i]?.auto?undefined:old[i]?.id,focus:defaults[i]||old[i]?.focus||'risk'}));
+      if(!previous)castSeats();
+      selectedSeat=Math.max(0,meetingSeats.findIndex(m=>!m.id));
+      paintSeats();
+    },'');
+    btn.dataset.subject=k;
+    btn.disabled=Boolean(previous);
+    return btn;
+  }));
+  describe();
+  startSeats(previous);
+  const hint=byId('rt-invitation');
+  hint.hidden=!invite?.source;
+  if(invite) {
+    const size=Math.min(5,Math.max(2,invite.people.length||3));
+    const defaults=subjectInfo(subject.value).seats;
+    meetingSeats=Array.from({length:size},(_,i)=>({id:invite.people[i]?.id,focus:defaults[i]||['risk','operations'][i-3]}));
+    // Named people keep their seats; with no unmatched names the rest come from the default team.
+    if(!invite.unknown?.length && !invite.ambiguities?.length)castSeats();
+    selectedSeat=Math.max(0,meetingSeats.findIndex(m=>!m.id));
+    paintSeats();
+    const issue=(invite.people.length>5?'最多五人，以下仅列出前五位。':'')+
+      (invite.ambiguities?.length?'需核对同名或不可用成员：'+invite.ambiguities.join('、')+'。':'')+
+      (invite.unknown?.length?'请核对未匹配的名字：'+invite.unknown.join('、')+'。':'');
+    hint.textContent=issue+'按姓名匹配了 '+invite.people.length+' 位同事，请核对出席名单、主持人和议题。';
+  }
+  const draft=selectRoute().page==='discussions'?'':byId(selectRoute().page==='project'?'project-say':'secretary-text').value;
+  field.value=previous?.request ?? invite?.topic ?? draft;
+  byId('design-note').textContent=previous?'调整会结束原讨论，旧授权不会沿用。':'只分享议题文字。点桌边的人可以换座或换视角。';
+  byId('design-dialog').showModal();
+  field.focus({preventScroll:true});
+}
+byId('design-new').onclick = () => openDesign();
+byId('design-project-new').onclick = () => openDesign(selectRoute().projectId);
+byId('design-close').onclick = () => byId('design-dialog').close();
+byId('design-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget, session = generation, submit = form.querySelector('button[type=submit]');
+  if (submit.disabled) return;
+  const subject = byId('design-subject').value==='compare'?undefined:byId('design-subject').value;
+  const project = byId('design-project').value || null, request = byId('design-request').value.trim();
+  if (request.length < (subject?1:5)) { byId('design-error').textContent = '请写下具体问题。'; return; }
+  const previous = replacingDesign;
+  const panel=meetingSeats.map(({id,focus})=>{
+    const {version,kind}=meetingRoster.people.find(p=>p.id===id);
+    return {id,focus,version,kind};
+  });
+  const rounds = subject ? Number(byId('design-rounds').value) : undefined;
+  const source = stableRequestId(form,{project,subject,request,panel,rounds,previous:previous?.room});
+  submit.disabled = true;
+  try {
+    const result = previous ? await post('/v1/designs/actions',{kind:'replace',room:previous.room,version:previous.version,source,request,panel,
+        ...(subject ? {rounds} : {})})
+      : await post('/v1/designs',{project,source,request,panel,subject,rounds,calls:subject?roundCalls(panel.length,rounds):12});
+    if (session !== generation) return;
+    byId('design-dialog').close();
+    const origin = byId(selectRoute().page==='secretary' ? 'secretary-text' : 'project-say');
+    if (!previous && selectRoute().page!=='discussions' && (origin.value.trim()===request || origin.value.trim()===invitationDraft)) { origin.value=''; origin.dispatchEvent(new Event('input')); }
+    delete form.dataset.requestPayload;
+    await refreshTask;
+    if (session !== generation) return;
+    await refresh();
+    if (session === generation) location.hash = subject || !project || selectRoute().page==='discussions' ? discussionUrl(result) : '#/project/' + encodeURIComponent(project);
+  } catch (error) {
+    if (session === generation) byId('design-error').textContent = error.message;
+  } finally { submit.disabled = false; }
+};
+
+function designStatus(row) {
+  if (row.error) return '已暂停';
+  return row.rejection && row.stage === 'revise' ? '复核退回' : designSteps[row.stage];
+}
+function designSummary() {
+  const rooms = snapshot.inbox?.designs;
+  byId('design-new').hidden = !rooms;
+  const panel = byId('design-progress');
+  panel.hidden = !rooms?.length;
+  if (!rooms) { panel.replaceChildren(); return; }
+  const sorted = [...rooms].sort((a,b)=>Number(Boolean(b.decision))-Number(Boolean(a.decision)) || b.updated-a.updated);
+  const details = node('details');
+  details.open = Boolean(panel.querySelector('details[open]'));
+  const due = rooms.reduce((n,r)=>n+(r.reviewDue||0),0);
+  details.open ||= due>0;
+  details.append(node('summary','战略委员会 · ' + rooms.length + (due ? ' · ' + due + ' 项待复盘' : '')));
+  for (const row of sorted) {
+    const link = node('a',undefined,'design-link');
+    link.href = discussionUrl(row);
+    link.append(node('strong',shortChoice(row.question,48)),node('small',(row.project?projectName(row.project):'独立话题')+' · '+row.lead+' · '+designStatus(row)));
+    details.append(link);
+  }
+  panel.replaceChildren(details);
+}
+
+function workCard(row) {
+  if(row.subject) {
+    const link=meetingLink(row);
+    link.className='discussion-row';
+    const summary=node('span');
+    summary.append(node('strong',shortChoice(row.question,54)),node('small',shortChoice(row.takeaway||row.members.join('、'),64)));
+    link.append(topicIcon(row.subject),summary,node('span',designStatus(row),'room-label'));
+    return link;
+  }
+  const card = node('article',undefined,'card proposal-track');
+  const heading = node('div',undefined,'proposal-heading');
+  const status = node('span',designStatus(row),'proposal-phase');
+  status.dataset.phase = row.stage;
+  const version = row.materials.length ? '第 '+row.materials.length+' 版 · ' : '';
+  heading.append(node('small','方案协商 · '+(version || '')+row.calls+' 次调用'),status);
+  card.append(heading,node('h3',shortChoice(row.question,90)),meetingOverview(row));
+  if (row.previousRequest) card.append(node('p','原问题 · '+row.previousRequest,'muted'));
+  if (row.chosen) card.append(node('p','你的选择 · '+row.chosen,'proposal-selection'));
+  const finished = ['sent','cancelled'].includes(row.stage);
+  const action = (kind,extra={}) => post('/v1/designs/actions',{kind,room:row.room,version:row.version,...extra});
+  const controls = node('div',undefined,'actions');
+  if (row.ticket) {
+    const link = node('a','查看工单 '+row.ticket);
+    link.href='#/tickets/'+encodeURIComponent(row.ticket);
+    card.append(link);
+  } else if (row.error) {
+    card.append(node('p',designProblems[row.error],row.rejection?'muted':'proposal-rejection'));
+    if (!row.active && !row.granted && ['budget','quota','invalid','expired','failed'].includes(row.error))
+      controls.append(button('继续协商',()=>approve('继续当前方案，期限延长到 24 小时后。'+(row.remaining ? '剩余 '+row.remaining+' 次调用。':'追加 8 次调用。'),()=>action('resume'))));
+  } else if (row.decision) {
+    controls.append(button('比较方案并选择',()=>{
+      byId('decision-list').replaceChildren(decisionCard(row.decision));
+      byId('decision-title').textContent='待你决定';
+      byId('decision-result').textContent='';
+      decisionCenter.showModal();
+    },''));
+  } else if (row.stage==='ready') {
+    card.append(node('p','两人已复核。需要推进时，可另行确认工单。','proposal-next'),ticketFromDiscussion(row));
+  } else if(row.stage==='unresolved') card.append(node('p',row.reason || '尚有未解决的事实问题，请补充依据后重新评审。','proposal-rejection'));
+  else if (!finished && row.stage==='authorized') card.append(node('p','已授权，正在交接。','proposal-next'));
+  if(row.granted && !finished) controls.append(button('撤回实施授权',()=>approve('撤回尚未交接的授权？',()=>action('withdraw'))));
+  if (!finished) {
+    card.append(node('small','剩余 '+row.remaining+' 次 · '+date(row.due)+' 到期','muted'));
+    if (!row.active) controls.append(button('调整议题或人员',()=>openDesign(row.project,row)));
+    controls.append(button('结束协商',()=>approve('结束本次协商？已发生的调用会保留，后续回复不会再推进方案。',()=>action('cancel'))));
+  }
+  card.append(controls);
+  const detail=node('details',undefined,'proposal-history');
+  detail.dataset.key=row.room;
+  detail.append(node('summary','查看方案与评审记录'),node('p','原始问题 · '+row.request));
+  if(row.acceptance) detail.append(node('p','验收要求 · '+row.acceptance));
+  if(row.materials.length>1) {
+    const delta=node('details');
+    delta.dataset.key=row.room+'-changes';
+    delta.append(node('summary','对比最近两版'));
+    const [before,after]=row.materials.slice(-2).map(body=>body.split(/(?<=[。！？])|\n/).map(s=>s.trim()).filter(Boolean));
+    for(const [title,lines,other] of [['上一版',before,after],['这一版',after,before]]) {
+      const change=node('section',undefined,'design-diff');
+      change.append(node('strong',title),node('p',lines.filter(line=>!other.includes(line)).join(' ') || '没有变化'));
+      delta.append(change);
+    }
+    detail.append(delta);
+  }
+  if(row.materials.length===1) row.materials.forEach((body,index)=>{
+    const entry=node('details');
+    entry.dataset.key=row.room+'-'+index;
+    entry.open=false;
+    entry.append(node('summary','第 '+(index+1)+' 版'),node('p',body,'design-body'));
+    detail.append(entry);
+  });
+  const usage = (row.usage ?? []).reduce((sum,u)=>sum+Number(u.input_tokens||0)+Number(u.output_tokens||0),0);
+  detail.append(node('p','已调用 '+row.calls+' 次 · '+(usage ? '已记录 '+usage.toLocaleString()+' 个输入及输出 token' : '暂无用量回执'),'muted'));
+  const list=node('ol');
+  for(const event of [...(row.history ?? [])].reverse()) {
+    const item=node('li');
+    item.dataset.kind=event.kind;
+    const line=node('details');
+    line.dataset.key=row.room+'-event-'+list.children.length+'-'+event.version+'-'+event.kind;
+    line.append(node('summary',event.actor+' · '+historyNames[event.kind]),node('p',event.detail));
+    item.append(node('small','第 '+event.version+' 版','proposal-version'),line);
+    list.append(item);
+  }
+  detail.append(list);
+  card.append(detail);
+  return card;
+}
+
+const decisionCenter = byId('decision-center');
+let decisionSignature;
+function waitingCount() {
+  const inbox = snapshot.inbox;
+  return (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
+    + inbox.pendingOwnerMessages.filter(message => message.proposal).length
+    + designCards().filter(card => card.selected == null).length : 0);
+}
+
+function decisionCard(item) {
+  const { terms, escalation, selected, lead } = item;
+  const card = node('article', undefined, 'choice-card');
+  const due = escalation.due ? ' · ' + date(escalation.due) + ' 前' : '';
+  card.append(node('small', (item.project ? projectName(item.project) : '独立话题') + ' · 第 ' + item.version + ' 版 · ' + lead + ' 负责' + due, 'muted'), node('h3', terms.question));
+  if (selectRoute().page === 'secretary') {
+    const link = node('a',item.workVersion?'查看讨论记录 →':'查看项目协商记录 →','choice-project');
+    link.href = item.workVersion ? discussionUrl({room:item.key}) : '#/project/' + encodeURIComponent(item.project);
+    link.onclick = () => decisionCenter.close();
+    card.append(link);
+  }
+  if (selected != null) {
+    const next = { revising: '等' + lead + '修订', verification: '等待独立复核', ready: '复核通过，实施需另行授权' };
+    card.append(node('strong', '已选「' + terms.options[selected] + '」'), node('p', next[item.phase]));
+    if (item.rejection) card.append(node('p', '上次复核未通过 · ' + item.rejection));
+    return card;
+  }
+  if (item.previous) {
+    const prior = item.previous.terms;
+    const changes = {question:'问题', scope:'范围', options:'选项', acceptance:'验收要求', evidence:'依据'};
+    const changed = Object.keys(changes).filter(key => JSON.stringify(terms[key]) !== JSON.stringify(prior[key]));
+    card.append(node('p', '上次选了「' + prior.options[item.previous.selection] + '」。'
+      + (changed.map(key => changes[key]).join('、') || '方案版本') + '已变化，请重新选择。', 'choice-change'));
+    for (const key of changed) card.append(node('p', changes[key] + ' · ' + [prior[key]].flat().join(' / ')
+      + ' → ' + [terms[key]].flat().join(' / '), 'muted'));
+  }
+  card.append(node('p', item.discussionEvidence));
+  const form = node('form'), choices = node('div', undefined, 'choice-options');
+  const submit = node('button', '确认选择，交给' + lead + '修订');
+  submit.disabled = true;
+  terms.options.forEach((option, index) => {
+    const label = node('label'), radio = node('input');
+    radio.type = 'radio';
+    radio.name = 'selection';
+    radio.value = String(index);
+    radio.required = true;
+    radio.onchange = () => { submit.disabled = false; };
+    label.append(radio, node('strong', option), node('span', item.reviews.find(review => review.choice === index)?.evidence, 'muted'));
+    choices.append(label);
+  });
+  const detail = node('details');
+  detail.append(node('summary', '查看依据与适用范围'), node('p', terms.scope + ' · ' + terms.acceptance), node('p', terms.evidence));
+  for (const reply of item.rebuttals) detail.append(node('p', reply.reviewer + ' 补充 · ' + reply.evidence));
+  const status = node('div');
+  status.setAttribute('role', 'status');
+  form.append(choices, node('p', lead + '建议「' + terms.options[escalation.recommended] + '」 · ' + escalation.reason, 'choice-advice'),
+    node('p', '暂不决定 · ' + escalation.consequence, 'muted'), detail,
+    node('small', '只记录本次取舍，不启动实施。', 'muted'), submit, status);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const session = generation;
+    const selection = Number(new FormData(form).get('selection'));
+    for (const control of form.elements) control.disabled = true;
+    status.textContent = '正在保存…';
+    try {
+      if (item.workVersion) await post('/v1/designs/actions',{kind:'decide',room:item.key,version:item.workVersion,revision:item.revision,issue:item.issue,selection});
+      else await post('/v1/secretary/decision-preview', {key:item.key, revision:item.revision, issue:item.issue, selection});
+      if (session !== generation) return;
+      if (selectRoute().page !== 'secretary') decisionCenter.close();
+      status.textContent = '已记录，正在更新进展…';
+      byId('decision-result').textContent = '已选「' + terms.options[selection] + '」，等待' + lead + '修订。';
+    } catch (error) {
+      if (session !== generation) return;
+      if (error.code === 'decision_changed' || error.code === 'design_changed') {
+        byId('decision-result').textContent = '方案已更新，原选择未提交。请核对最新内容。';
+      } else {
+        status.textContent = '未能确认保存结果，请重试。';
+        for (const control of form.elements) control.disabled = false;
+        return;
+      }
+    }
+    await refreshTask;
+    if (session === generation) await refresh();
+  };
+  card.append(form);
+  return card;
+}
+
+function renderDecisions() {
+  const cards = designCards();
+  const targets = () => [...byId('secretary-feed').querySelectorAll('.decision, .topic-report.open')];
+  const entries = targets().map(target => {
+    const title = target.querySelector('h3,strong')?.textContent || '待确认事项';
+    const detail = target.querySelector('p')?.textContent;
+    return {title:detail ? title + ' · ' + headline(detail, 55) : title, due:Number(target.dataset.due) || null};
+  });
+  const signature = JSON.stringify([cards, entries]);
+  if (decisionSignature === signature) return;
+  decisionSignature = signature;
+  // Resolve against the current feed, in feed order. Sorting the index must never redirect a jump.
+  const pending = entries.map(({title, due}, index) => {
+    const jump = button(title + '  →', () => {
+      const target = targets()[index];
+      if (!target) return;
+      decisionCenter.close();
+      if (!secretaryWide.matches && byId('secretary').dataset.panel === 'open') {
+        secretaryPanelOpen = false;
+        renderSecretaryPanel();
+      }
+      if (!target.matches('a')) target.tabIndex = -1;
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:'start'});
+    }, 'secondary choice-jump');
+    if (due) jump.append(node('small', '截止 ' + date(due)));
+    return {due, element:jump};
+  });
+  for (const card of cards) {
+    if (card.selected == null) pending.push({due:card.escalation.due, element:decisionCard(card)});
+  }
+  const list = byId('decision-list');
+  pending.sort((a,b) => (a.due || Infinity) - (b.due || Infinity));
+  list.replaceChildren(...pending.map(row => row.element), ...cards.filter(c => c.selected != null).map(decisionCard));
+  if (!list.childElementCount) list.append(node('p', '暂无待决定事项。'));
+  byId('decision-title').textContent = waitingCount() ? '待你决定 · ' + waitingCount() : '方案进展';
+}
+byId('decision-open').onclick = () => {
+  decisionSignature = undefined;
+  byId('decision-result').textContent = '';
+  renderDecisions();
+  decisionCenter.showModal();
+};
+byId('decision-close').onclick = () => decisionCenter.close();
+
 function renderSecretary(active) {
   const inbox = snapshot.inbox;
   if (relaySeenUpTo === null && snapshot.secretaryChat) relaySeenUpTo = Math.max(0, ...(snapshot.secretaryChat?.messages ?? []).map(message => message.answeredAt ?? 0));
@@ -2349,6 +3740,7 @@ function renderSecretary(active) {
     if (text) timeline.push([message.createdAt, node('p', text, 'owner-message')]);
     if (message.state === 'awaiting_confirmation') {
       const item = entry('需要你确认', describe(message), 'reply card decision');
+      item.dataset.due = message.expiresAt;
       item.append(button('查看并确认', () => confirmMessage(message), ''));
       timeline.push([message.createdAt, item]);
     } else {
@@ -2365,6 +3757,33 @@ function renderSecretary(active) {
     timeline.push([item.createdAt ?? 0, publicationCard(item, 'reply card decision')]);
   }
   fill('secretary-feed', timeline.sort((a, b) => a[0] - b[0]).map(([, item]) => item), '暂无简报或待决定事项。');
+  designSummary();
+  const preview = Boolean(inbox?.decisionPreview);
+  byId('secretary-form').hidden = preview;
+  byId('secretary-text').placeholder = '告诉' + secretaryName() + '你想做什么，或说「开个研讨会，邀请小林、阿禾讨论新选题」';
+  if (!timeline.length && (preview || snapshot.secretaryChat)) {
+    const intro = node('section', undefined, 'secretary-welcome');
+    const heading = preview ? (waitingCount() ? '有方案需要你定方向' : '查看方案的下一步') : '今天想推进什么？';
+    intro.append(node('h2', heading));
+    if (preview) {
+      intro.append(node('p', '隔离演示 · 使用示例数据，关闭服务后清空。不会发送消息或派工。', 'muted'));
+      if (inbox.decisionPreview.length) intro.append(button(inbox.decisionPreview[0].terms.question, () => byId('decision-open').click()));
+    } else {
+      intro.append(node('p', '选一个开头，补充后再发送。', 'muted'));
+      for (const [title, draft] of [['查进度','帮我整理当前项目的进展，列出需要我决定的事。'],
+        ['记想法','帮我记一个想法：'], ['一起想想','帮我理清这个想法，先不用执行。']]) {
+        intro.append(button(title, () => {
+          const input = byId('secretary-text');
+          if (title==='一起想想' && inbox?.designs) { openDesign(); return; }
+          if (!input.value.trim()) input.value = draft;
+          input.focus();
+          fitComposer();
+        }));
+      }
+    }
+    byId('secretary-feed').replaceChildren(intro);
+  }
+  if (decisionCenter.open) renderDecisions();
   const memory = snapshot.secretaryMemory?.memory?.replace(/^# 记忆\s*/, '').replace(/^#+\s*/gm, '').trim();
   byId('secretary-memory').textContent = memory || '还没有记下什么。跟秘书说说你的偏好，它会记住。';
   const schedule = snapshot.secretary?.schedule;
@@ -2399,9 +3818,7 @@ function renderSecretary(active) {
 let secretaryLanded = false;
 let secretaryLeft = null;
 function renderOverview(active, runningCount, schedule) {
-  const inbox = snapshot.inbox;
-  const waiting = (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
-    + inbox.pendingOwnerMessages.filter(message => message.proposal).length : 0);
+  const waiting = waitingCount();
   const hour = new Date().getHours();
   byId('overview-greeting').textContent = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
   byId('overview-line').textContent = (waiting ? waiting + ' 件事等你决定' : '今天没有要你决定的事')
@@ -2421,7 +3838,7 @@ function renderOverview(active, runningCount, schedule) {
     return item;
   };
   byId('overview-stats').replaceChildren(
-    stat('等你决定', waiting, waiting ? 'attn' : 'calm', waiting ? '在下方对话里' : '没有积压'),
+    stat('等你决定', waiting, waiting ? 'attn' : 'calm', waiting ? '点击页头查看' : '没有积压'),
     stat('进行中', runningCount, 'green', runningCount ? '员工正在执行' : '暂时空闲'),
     stat('推进中项目', active.length, 'blue', '授权范围内'),
     stat('下次汇报', next ? time(next[1]) : '—', 'purple', next ? (next[2] ? next[2] + ' ' : '') + next[0] : '未设置'),
@@ -2458,6 +3875,15 @@ const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
 // A project keeps working in its own session, whatever tool that session belongs to. The engineering
 // setting only names the tool for a new session, when there is nothing recent to continue.
+// A person runs on their own tool, or follows their department step until one is set.
+const memberSteps = { secretary:'secretary', product:'secretary', business_lead:'secretary', product_operator:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+  reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab' };
+function personAgent(person, explain) {
+  if (person.runtime) return agents[person.runtime];
+  const step = snapshot.agents?.roles.find(item => item.role === memberSteps[person.role]);
+  if (!step) return '';
+  return agents[step.agent] + (explain ? '（跟随' + (departments[step.department] ?? '') + step.label + '设置）' : '');
+}
 function defaultAgent(role) { return snapshot.agents?.roles.find(item => item.role === role)?.agent; }
 
 // DSH sessions live in the DeepSeek Harness desktop app: its `desktop` profile cannot be booted from the
@@ -2604,6 +4030,12 @@ function renderDevelopment(engineering, active) {
     const main = node('div'), title = node('h3');
     title.append(projectPageLink(project), node('span', tierLabels[tier], 'tier ' + tier));
     main.append(title);
+    const design = snapshot.inbox?.designs?.find(item=>item.project===project.id && !['sent','cancelled'].includes(item.stage));
+    if (design) {
+      const link = node('a', '方案 · '+designStatus(design)+' · '+headline(design.question,40), 'design-project-status');
+      link.href = '#/project/' + encodeURIComponent(project.id);
+      main.append(link);
+    }
     const summary = projectSummary(open.length ? null : delivery, brief, found);
     if (summary) main.append(node('p', summary, 'project-summary'));
     // What stops it, in words, right where the Owner sees that it stopped.
@@ -2805,7 +4237,7 @@ const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(ti
 function renderTicket(key) {
   scopeComposer('ticket-talk', 'ticket-say', key ?? '');
   const { detail, missing } = loadTicket(key);
-  // 运营部 and 实验室 tickets are their draft's and idea's own pages.
+  // 内容创作部 and 实验室 tickets are their draft's and idea's own pages.
   if (detail?.recordKind === 'draft') { location.replace('#/article/' + encodeURIComponent(detail.recordId)); return; }
   if (detail?.recordKind === 'exploration' && detail.ideaId) { location.replace('#/lab/' + encodeURIComponent(detail.ideaId)); return; }
   const meta = byId('ticket-meta');
@@ -2983,7 +4415,7 @@ function renderBoard() {
   select.replaceChildren(new Option('全部项目', ''), ...projectIds.map(id => new Option(projectName(id), id)));
   select.value = boardState.project;
   select.onchange = () => { boardState.project = select.value; render(); };
-  byId('board-departments').replaceChildren(...[['', '全部'], ['engineering', '研发部'], ['operations', '运营部'], ['lab', '实验室']].map(([id, label]) => {
+  byId('board-departments').replaceChildren(...[['', '全部'], ['engineering', '研发部'], ['operations', '内容创作部'], ['lab', '实验室']].map(([id, label]) => {
     const chip = button(label, () => { boardState.department = id; render(); }, 'secondary small chip' + (boardState.department === id ? ' active' : ''));
     chip.setAttribute('aria-pressed', String(boardState.department === id));
     return chip;
@@ -3105,10 +4537,122 @@ function scopeComposer(formId, sayId, target) {
   delete form.dataset.messagePayload;
 }
 
+const phaseNames = {
+  independentReview:'独立评审中', discussion:'核对分歧中', awaitingOwner:'待你决定',
+  revising:'等待修订', verification:'独立复核中', ready:'复核通过',
+};
+const historyNames = {
+  freeze:'冻结方案', repair:'修复阻塞', review:'独立意见', rebut:'补充证据', closeDiscussion:'核对分歧',
+  decide:'决定', revise:'提交修订', verify:'复核通过', reject:'退回修订', withdraw:'撤回授权', authorizeImplementation:'实施授权',
+};
+
+function timelineCard(item, simulation) {
+  const card = node('article', undefined, 'card proposal-track');
+  const tag = node('span', item.rejection && item.phase === 'revising' ? '复核退回' : phaseNames[item.phase], 'proposal-phase');
+  tag.dataset.phase = item.phase;
+  const heading = node('div', undefined, 'proposal-heading');
+  heading.append(node('small', '方案协商  /  第 ' + item.version + ' 版  ·  ' + item.lead + ' 负责'), tag);
+  card.append(heading, node('h3', item.question));
+  if (item.choice) card.append(node('p', '你的选择 · ' + item.choice, 'proposal-selection'));
+  const next = {
+    independentReview:'两位评审分别检查同一版方案。收齐后再公开意见。',
+    discussion:'评审正在核对证据，暂时无需你处理。',
+    awaitingOwner:'团队已核对事实，剩下一项取舍需要你决定。',
+    revising:item.lead + (item.rejection ? '需要修复以下问题。原选择仍有效。' : '将根据你的选择修订方案。'),
+    verification:'已通过 ' + item.verificationCount + ' / 2 项独立复核。',
+    ready:item.authorized ? '已单独记录实施授权。' : '两人均已复核。实施仍需单独授权，尚未派工。',
+  };
+  card.append(node('p', next[item.phase], 'proposal-next'));
+  if (item.rejection && item.phase === 'revising') card.append(node('p', item.rejection, 'proposal-rejection'));
+  if (item.phase === 'awaitingOwner') {
+    card.append(button('比较两个方案', () => {
+      const target = snapshot.inbox?.decisionPreview?.find(row => row.key === item.key && row.revision === item.revision);
+      if (!target) { void refresh(); return; }
+      byId('decision-list').replaceChildren(decisionCard(target));
+      byId('decision-title').textContent = '待你决定';
+      byId('decision-result').textContent = '';
+      decisionCenter.showModal();
+    }, ''));
+  }
+  if (simulation && item.phase === 'revising') {
+    const step = button(item.rejection ? '模拟修正并重新复核' : '模拟修订与复核', async () => {
+      const session = generation;
+      step.disabled = true;
+      try {
+        await post('/v1/secretary/decision-preview/simulate',{key:item.key,sequence:item.sequence});
+      } catch (error) {
+        if (session === generation) notice(error.code === 'decision_changed' ? '进度已变化，正在重新读取。' : '未能确认复核结果，请刷新。',true);
+      } finally {
+        await refreshTask;
+        if (session === generation) await refresh();
+        step.disabled = false;
+      }
+    }, '');
+    card.append(step);
+  }
+  const history = node('details', undefined, 'proposal-history');
+  history.dataset.key = item.key;
+  history.append(node('summary', '协商记录 · ' + item.history.length + ' 条'));
+  const list = node('ol');
+  let version;
+  for (const event of [...item.history].reverse()) {
+    const row = node('li');
+    if (version !== event.version) {
+      version = event.version;
+      row.append(node('small', '第 ' + version + ' 版', 'proposal-version'));
+    }
+    const title = node('strong', event.actor + ' · ' + historyNames[event.kind]);
+    row.dataset.kind = event.kind;
+    row.append(title,node('p', event.detail));
+    list.append(row);
+  }
+  history.append(list);
+  card.append(history);
+  return card;
+}
+
+let timelineRequest;
+function renderTimelines(projectId) {
+  const panel = byId('project-deliberations');
+  const inbox = snapshot.inbox;
+  const live = Boolean(projectId && inbox?.designs);
+  byId('design-project-new').hidden = !live || projects().find(p=>p.id===projectId)?.state!=='active';
+  const enabled = Boolean(projectId && (inbox?.decisionPreview || live));
+  byId('project').classList.toggle('preview-project',enabled && !live);
+  if (!enabled || timelineRequest?.projectId !== projectId) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    timelineRequest = undefined;
+  }
+  if (!enabled || timelineRequest?.inbox === inbox) return;
+  const pending = timelineRequest = {projectId,inbox};
+  const active = () => timelineRequest === pending && selectRoute().projectId === projectId && snapshot.inbox === inbox;
+  request((live ? '/v1/designs?project=' : '/v1/secretary/decision-preview?project=') + encodeURIComponent(projectId)).then(result => {
+    if (!active()) return;
+    const expanded = new Map([...panel.querySelectorAll('details')].map(detail => [detail.dataset.key,detail.open]));
+    const priority = row => row.decision ? 0 : ['cancelled','sent'].includes(row.stage) ? 2 : 1;
+    const items = live ? result.rooms.sort((a,b)=>priority(a)-priority(b) || b.updated-a.updated).map(workCard) : result.timelines.map(item => timelineCard(item,result.simulation));
+    panel.replaceChildren(...items);
+    for (const detail of panel.querySelectorAll('details')) if (expanded.has(detail.dataset.key)) detail.open = expanded.get(detail.dataset.key);
+    panel.hidden = !items.length;
+  }).catch(error => {
+    if (!active()) return;
+    panel.hidden = error.code === 'not_found';
+    panel.replaceChildren(node('p','暂时读不到协商记录。'),button('重新读取', () => {
+      timelineRequest = undefined;
+      renderTimelines(projectId);
+    }));
+  });
+}
+
 function renderProject(projectId) {
   scopeComposer('project-talk', 'project-say', projectId ?? '');
   if (projectId) loadProjectDeliveries(projectId);
   const facts = projectFacts(projectId), { project, found, deliveries, delivery, job, brief, title } = facts;
+  renderTimelines(project?.id);
+  const back = byId('project').querySelector('.article-back');
+  back.textContent = snapshot.inbox?.decisionPreview ? '← 秘书 · 隔离演示' : '← 研发部';
+  back.href = snapshot.inbox?.decisionPreview ? '#/secretary' : '#/dev';
   byId('project-title').textContent = title;
   const meta = byId('project-meta');
   meta.replaceChildren();
@@ -3713,7 +5257,7 @@ function updateWorkspaceForm() {
   byId('project-workspace-destination').textContent=managed ? '放在：'+target : target ? '' : '选一个文件夹，或粘贴完整路径。';
   const moving=Boolean(frozen.version && target && target!==frozen.path);
   byId('project-workspace-migration').hidden=!moving;
-  const stale=(current?.version ?? 0)!==frozen.version || (current?.canonicalPath ?? current?.path ?? null)!==frozen.path;
+  const stale=frozen.conflict || (current?.version ?? 0)!==frozen.version || (current?.canonicalPath ?? current?.path ?? null)!==frozen.path;
   byId('project-workspace-reload').hidden=!stale;
   byId('project-workspace-version').textContent=stale ? '目录设置已有更新。请先读取当前设置，再继续保存。'
     : '';
@@ -3811,8 +5355,12 @@ byId('project-workspace-form').onsubmit=async event=>{
     await mutation('/v1/projects/'+encodeURIComponent(frozen.projectId)+'/workspace'+(moving ? '/migrate' : ''),
       {...payload,operationId:stableRequestId(form,{projectId:frozen.projectId,...payload})},moving ? '目录已切换，原材料与历史引用保留。' : '项目目录已保存。');
     if(session===generation){workspaceEditing=null;workspaceFormSnapshot=undefined;renderProjectWorkspaces();}
-  } catch(error){if(session===generation)notice(error.message,true);}
-  finally{if(session===generation){delete form.dataset.pending;updateWorkspaceForm();}}
+  } catch(error) {
+    if(session===generation) {
+      if(error.code==='workspace_version_conflict') frozen.conflict=true;
+      notice(error.message,true);
+    }
+  } finally{if(session===generation){delete form.dataset.pending;updateWorkspaceForm();}}
 };
 
 function renderPublishHosts() {
@@ -4029,7 +5577,7 @@ function skillRow(name, role) {
   return row;
 }
 
-const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
+const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
 
 function renderCallLimits(roster) {
   if (!roster?.callLimits) return fill('call-limits', [], '调用上限尚未接入。');
@@ -4208,6 +5756,7 @@ let composerImages = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], maxImages = 4, maxImageBytes = 5 * 1024 * 1024;
 
 function renderComposerImages() {
+  secretaryInvitePreview();
   const box = byId('secretary-images');
   box.replaceChildren(...composerImages.map((image, index) => {
     const item = node('div', undefined, 'composer-image');
@@ -4237,6 +5786,22 @@ async function addComposerImages(files) {
   renderComposerImages();
 }
 
+let sendAsChat=false;
+function secretaryInvitePreview() {
+  const box=byId('rt-invite-preview'),text=byId('secretary-text').value.trim();
+  box.replaceChildren();
+  const draft=!sendAsChat && !composerImages.length && snapshot.inbox?.designRoster &&
+    Roundtable.invitation(text,snapshot.inbox.designRoster.people,projects());
+  box.hidden=!draft;
+  if(!draft)return;
+  box.append(node('strong','准备开会'));
+  for(const person of draft.people.slice(0,5)){
+    const icon=Roundtable.portrait(Roundtable.faceIndex(person));
+    icon.setAttribute('aria-label',person.name);box.append(icon);
+  }
+  box.append(node('small',draft.people.length?draft.people.map(p=>p.name).join('、'):'回车选择出席人'),
+    button('当作普通消息',()=>{sendAsChat=true;secretaryInvitePreview();byId('secretary-text').focus();}));
+}
 function fitComposer() {
   const input = byId('secretary-text');
   input.style.height = 'auto';
@@ -4246,6 +5811,7 @@ function fitComposer() {
 {
   const form = byId('secretary-form'), input = byId('secretary-text'), file = byId('secretary-file');
   input.addEventListener('input', fitComposer);
+  input.addEventListener('input',()=>{sendAsChat=false;secretaryInvitePreview();});
   input.addEventListener('keydown', event => {
     // Enter sends; Shift+Enter is a new line; Enter that confirms an input-method candidate does neither.
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -4277,12 +5843,20 @@ function fitComposer() {
 bindForm('secretary-form', async (form, session) => {
   const text = byId('secretary-text').value.trim();
   if (!text && !composerImages.length) return;
+  if (!composerImages.length && snapshot.inbox?.designRoster && !sendAsChat) {
+    const invite=Roundtable.invitation(text,snapshot.inbox.designRoster.people,projects());
+    if(invite) {
+      openDesign(invite.project,undefined,invite.subject,{...invite,source:text,topic:invite.topic||text});
+      return;
+    }
+  }
   const images = composerImages.map(({ mime, data }) => ({ mime, data }));
   const messageId = stableRequestId(form,{text,images:images.map(image => image.data.length + ':' + image.data.slice(-32))},'message');
   const result = await post('/v1/secretary/messages', { text,messageId,images });
   if (session !== generation) return;
   form.reset();
   composerImages = [];
+  sendAsChat=false;
   renderComposerImages();
   fitComposer();
   delete form.dataset.messagePayload;
@@ -4703,6 +6277,32 @@ byId('approval').addEventListener('close', async event => {
 
 byId('disconnect').onclick = () => {
   generation++;
+  timelineRequest = undefined;
+  byId('preview-project-link').removeAttribute('href');
+  byId('preview-project-link').textContent = '';
+  byId('workspace').classList.remove('sample-room');
+  byId('project-deliberations').replaceChildren();
+  byId('design-progress').replaceChildren();
+  byId('design-form').reset();
+  discussionView=conversion=undefined;
+  byId('discussion-content').replaceChildren();
+  byId('convert-form').reset();
+  byId('convert-project').replaceChildren();
+  byId('convert-targets').replaceChildren();
+  byId('convert-kind').onchange=null;
+  Roundtable.roster([]);
+  meetingRoster=undefined; meetingSeats=[];
+  for (const field of ['design-seats','design-list','rt-projects','rt-lenses','rt-subjects']) byId(field).replaceChildren();
+  byId('rt-link-project').textContent='';
+  byId('rt-invitation').textContent='';
+  invitationDraft=undefined;
+  sendAsChat=false;
+  byId('rt-invite-preview').replaceChildren();
+  byId('rt-invite-preview').hidden=true;
+  delete byId('design-form').dataset.requestPayload;
+  replacingDesign = undefined;
+  byId('decision-list').replaceChildren();
+  byId('decision-result').textContent = '';
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
   runtimeStatusUnavailable = false; secretaryReadUnavailable = false;
   articleLifecycle = null; articleCache.clear(); articleShown = null; articleQuote = '';
@@ -4776,6 +6376,8 @@ renderSecretaryPanel();
 
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
+  if (decisionCenter.open) decisionCenter.close();
+  for(const dialog of ['design-dialog','convert-dialog']) if(byId(dialog).open) byId(dialog).close();
   const shown = byId('page-title').dataset.page;
   const next = selectRoute();
   if (employeeProfileEdit && (next.page !== 'settings' || next.tab !== 'team')) closeEmployeeProfile({ restoreFocus: false });
@@ -4783,7 +6385,7 @@ window.addEventListener('hashchange', () => {
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
-  if (page !== shown || ['article', 'topics'].includes(page)) {
+  if (page !== shown || ['article', 'topics','discussions'].includes(page)) {
     byId('page-title').focus();
     // Pages share one scroll; a new page starts at its top. The conversation keeps the reading position,
     // unless a newer message arrived meanwhile, then it opens on the latest turn.

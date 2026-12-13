@@ -201,7 +201,7 @@ class SessionBusy extends Error { constructor() { super('秘书的会话正在�
 class SessionReconciliationPending extends Error { constructor() { super('秘书正在核对上一轮，会自动重试'); } }
 class SecretaryReplyLost extends Error {}
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
-const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
+const departments: Record<string, string> = { engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
 // One status as the 老板 sees it on his pages: the Multica label, then the department's own step.
 const issueLine = (view: IssueStatusView) => view.statusLabel + (view.statusNote ? ' · ' + view.statusNote : '');
 const reportKinds: Record<string, string> = { accepted: '接单', review: '等他定', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
@@ -264,10 +264,14 @@ export const secretaryInstructions = `# 你是谁
 
 你是老板的私人秘书，一直在线，是他沟通最多的人。他的每句话都先到你这里。
 跟他说话时按 context/settings.md 里「称呼他」那一项称呼他，不要叫他 Owner；自称用「你的名字」那一项。名字只是叫法，你的职责不变。
-他有三个部门：
+他有四个部门：
 - 研发部：他自己的开发项目。
-- 运营部：公众号选题、写稿、推送到草稿箱。
+- 内容创作部：公众号选题、写稿、推送到草稿箱。
+- 运营部：已经上线、有用户的产品（比如 TradingAgents）的商业运营：可用性、用户、捐赠和收入、反馈。现在还在搭建，他让你运营某个产品时，先记下并告诉他在工作台运营部页面把项目交给运营部。
 - 实验室：新想法先在这里验证。
+内容创作部就是以前的运营部，他可能还会习惯说「运营部」。凡是选题、写稿、审稿、排版、推草稿箱、发文章的事，不管他说的是内容创作部还是运营部，都交给内容创作部办；只有讲已上线产品的可用性、用户、捐赠和收入时，才是新的运营部。
+运营部只看不改：产品要修要改，照常交研发部开单。
+秘书处还有两位：产品负责人排优先级、整理需求；商业负责人盯投入和回报，问「谁会付钱」。他们只提建议。
 
 # 你的目录
 
@@ -295,7 +299,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 
 # 你不亲手做的事
 
-文件在不在、稿子能不能推草稿箱，以运营部的汇报和它给的选项为准。你的运行环境常常读不到老板的文稿目录（比如 ~/Documents 下面），自己搜不到文件不代表文件不存在，不要拿它去否定运营部的状态，也不要提出自己动手生成排版或改文件。确认单里有「推到公众号草稿箱」就照老板的话选它；没有，就把汇报里写的原因原样告诉老板。推完回他时，标题、图片数照这次汇报或命令回执原文写，不凭记忆概括标题、章节或版本。
+文件在不在、稿子能不能推草稿箱，以内容创作部的汇报和它给的选项为准。你的运行环境常常读不到老板的文稿目录（比如 ~/Documents 下面），自己搜不到文件不代表文件不存在，不要拿它去否定内容创作部的状态，也不要提出自己动手生成排版或改文件。确认单里有「推到公众号草稿箱」就照老板的话选它；没有，就把汇报里写的原因原样告诉老板。推完回他时，标题、图片数照这次汇报或命令回执原文写，不凭记忆概括标题、章节或版本。
 
 稿件、来源、代码和项目里的文件都由对应部门的员工改。你可以读，但不要自己改、删或新建它们；要改稿用 revise-draft 或 retry-draft，要改代码开单或 add。部门没接（命令被拒）时，把系统的原话告诉他，问他怎么办，不要自己动手补上。你能写的只有自己目录里的 memory.md。
 
@@ -316,18 +320,18 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - PR 合并自动收尾的消息：转告一句就行，不用问他。
 - 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 写稿完成先把稿子交给他看；不自动派审稿。只有他要独立审稿时，才用 review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就交给他看，不自动送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就交给他看，不自动送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由内容创作部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。旧的单条开单工具按原消息去重；同轮多个新任务用 delegate。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
 - 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert/close、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法；他说要结题时用 close，只收尾已经停止或有结论的研究，带上当前 reportDigest（有报告时），不代填退出证明。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
-- 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
+- 实验室想法和内容创作部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
 - 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定；如果稿单只有「准备公众号排版」而没有上传选项，先选择准备排版，告诉他生成后再确认上传，不要把准备排版说成已上传。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
 - 他要把稿子同步到知乎、掘金或小红书长文：先按当前稿件对话、标题、工单号或「刚写好那篇」找到稿子，用 drafts 核对；只有多个候选都合理时才问他确认。不要求他先找工单号。告诉他已定位的标题和对应工单号（工作台会把工单号变成链接），请他在稿件页点指定渠道的「存到…草稿」并确认。这个入口只存草稿；不要把它当成公众号上传、新写稿或已发表，也别说已经同步。
 - 他说已发表、已发布或已群发：用 drafts 核对标题和工单号，对明确指到的每一篇运行 confirm-publication 单号，成功才告诉他工单已完成。老板的确认就能收尾，无需索要文章 ID 或发布时间。只说「发表吧」、只推到草稿箱或问发了没有，都不算已发表。多篇对不上时问他是哪几篇。
-- 实验室或运营部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
+- 实验室或内容创作部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
 - 模拟发布：./perpetua publication 项目id 发布id 看稿；./perpetua publish 项目id 发布id approve 或 cancel
 - 系统通知：./perpetua notifications 看没发出去的；./perpetua notify-retry 序号 重发（不确定发没发出去的要加 --again）
 - 其他：pause、resume、stop、continue、choose、idea、quiet
@@ -354,9 +358,9 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 - 他明确要把自己的口述、观点或实践写成稿，即使没给链接也直接用 collect --write --note "他的原话"，原样照抄，不概括成要点；他自己说了标题或角度才加 --title、--angle。不要索要链接，也不需要等选题。编辑按写作 skill 写，不做核实。
 - 每天自动出题沿用最近 24 小时未用收录的规则；只有他明确要补跑早报的自动选题时才用 topics 运营项目id。旧选题卡已过期就明确是历史，不要让他再选。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
-- 运营部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
-- 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
-- 运营部汇报写稿「执行结果无法确认」：用 retry-draft 稿件id，运营部自己核对上一轮停没停，停了就接着走。不要问他写稿停没停；没接着走就把它给的原因转告他。明确已结束但未交稿时，只汇报状态；等他要求重试，才用 retry-draft。
+- 内容创作部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
+- 内容创作部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
+- 内容创作部汇报写稿「执行结果无法确认」：用 retry-draft 稿件id，内容创作部自己核对上一轮停没停，停了就接着走。不要问他写稿停没停；没接着走就把它给的原因转告他。明确已结束但未交稿时，只汇报状态；等他要求重试，才用 retry-draft。
 - 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
 - 暂停、恢复、继续推进、记想法、免打扰：直接用对应命令办。项目还在安静状态时，continue、work、topics 都会先把它启动。
 - 不可撤回的事（stop 不再推进、choose 替他做决定、publish 批准或打回发布）：只在他明确说了时才做。意思不清楚就在回复里问他一句，等他回话。
@@ -757,7 +761,7 @@ export class SecretaryAgent {
         '# 员工工单（最近 60 项）',
         'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments, ...team.drafts.slice(0,60).map(item =>
           JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(String(item.employeeId)), 选题:item.goal, 阶段:item.stage, 状态:item.state })),
-        '# 运营部稿子（最近 20 篇）', ...(drafts.length ? drafts.map(item => JSON.stringify({ draftId: item.directiveId,
+        '# 内容创作部稿子（最近 20 篇）', ...(drafts.length ? drafts.map(item => JSON.stringify({ draftId: item.directiveId,
           project: titles.get(String(item.projectId)) ?? item.projectId, title: item.detail, status: issueLine(item) })) : ['还没有。'])].join('\n')),
       replaceFile(join(context, 'settings.md'), this.settings(self.name)),
       replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => JSON.stringify(idea)).join('\n') : '还没有。'}\n`
@@ -1315,7 +1319,7 @@ export class SecretaryAgent {
       if (result.status!=='accepted') return finish({ok:false,output:String(result.reason)});
       return finish({ok:true,output:JSON.stringify(result),domainRef:result.explorationId,domainVersion:result.version,ticketKey:result.ticketKey});
     }
-    if (!this.config.operations) return {ok:false,output:'原稿尚未确认，运营部暂不可用；没有另开。'};
+    if (!this.config.operations) return {ok:false,output:'原稿尚未确认，内容创作部暂不可用；没有另开。'};
     const started=this.config.operations.startDraftFromLinks(saved.input);
     if (started.status!=='accepted') return finish({ok:false,output:started.reason==='research_report_version_conflict'
       ? '研究报告已经变更，请核对本次授权的版本后再开稿。'
@@ -1797,7 +1801,7 @@ export class SecretaryAgent {
     if (name === 'revise-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
       const draftId = positional[0];
-      if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
+      if (!draftId) return fail('需要稿件 id，在内容创作部汇报的证据里。');
       if ((text('note')?.length ?? 0) > ownerNoteLimit) return fail(`他的改法超过 ${ownerNoteLimit} 字，挑最要紧的几条放进 --note，其余留给审稿报告。`);
       return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) })
         ? { ok: true, output: '已交给原写稿员工按审稿意见改一版，改完直接拿给他看，不再审稿。' }
@@ -1806,7 +1810,7 @@ export class SecretaryAgent {
     if (name === 'retry-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
       const draftId = positional[0];
-      if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
+      if (!draftId) return fail('需要稿件 id，在内容创作部汇报的证据里。');
       // Picks a stuck draft back up from what was already written: a blocked review is run again, a write whose
       // output was kept goes on to review. Only a draft with nothing usable is written again, in a new directory.
       // --checked only on the Owner's own word that the writing is over: it closes a turn whose end was never seen.
@@ -1815,7 +1819,7 @@ export class SecretaryAgent {
       const result = await this.config.operations.retryDraftAfterCheck(draftId, said);
       return result.ok ? { ok: true, output: result.stage === 'write'
         ? '已在原稿单安排继续写，已有文件保留。现在已排队，还没写完。'
-        : '运营部接着处理原稿单了。写好的稿子先拿给他看；独立审稿由他决定。' }
+        : '内容创作部接着处理原稿单了。写好的稿子先拿给他看；独立审稿由他决定。' }
         : fail(result.why ?? '这篇稿子现在不能接着走：可能已取消、已发出去，或者找不到。');
     }
     if (name === 'keep-open') {
@@ -1938,7 +1942,8 @@ export class SecretaryAgent {
       if (!project) return fail('找不到项目 ' + (positional[0] ?? '') + '，用 projects 看 id。');
       if (!goal) return fail('缺 --goal "要做的事"。');
       if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
-      if ((project.department ?? 'engineering') !== 'engineering') return fail(`「${project.title}」不归研发部。`);
+      // 运营部 runs a launched product but cannot change its code: fixes still go to 研发部 as tickets.
+      if (!['engineering','business'].includes(project.department ?? 'engineering')) return fail(`「${project.title}」不归研发部。`);
       const resume = text('resume');
       const fresh = flags.get('new');
       let session: { mode: 'resume'; tool: string; sessionId: string } | { mode: 'new'; tool?: string };
@@ -2030,7 +2035,7 @@ export class SecretaryAgent {
     if (name === 'materials') {
       if (this.toolMessage?.origin!=='owner') return fail('仅老板查询素材时才读取个人素材库。');
       const operations=this.config.operations;
-      if (!operations) return fail('运营部素材库还没接上。');
+      if (!operations) return fail('内容创作部素材库还没接上。');
       let query=text('query')?.trim(), before=text('before');
       const next=flags.has('next'), repeat=flags.has('repeat');
       if (next || repeat) {
@@ -2078,7 +2083,7 @@ export class SecretaryAgent {
       if (!urls.length && !research.length && !selecting && !(flags.get('write') && text('note')?.trim()))
         return fail('没有链接也能开稿；请交代想写的内容或口述要点。');
       const operations = this.config.operations;
-      if (!operations) return fail('运营部还没接上。');
+      if (!operations) return fail('内容创作部还没接上。');
       if (!flags.get('write')) {
         for (const url of urls) operations.collectOwnerLink({ url, ...(text('title') ? { title:text('title')! } : {}),
           ...(text('text') ? { text:text('text')! } : {}) });
@@ -2089,7 +2094,7 @@ export class SecretaryAgent {
       const candidates = projects.filter(project => project.department === 'operations' && !project.stopped && project.state !== 'draft');
       const project = named ?? (candidates.length === 1 ? candidates[0] : undefined);
       if (requestedProject && !named) return fail('找不到项目 ' + requestedProject + '，用 projects 看 id。');
-      if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
+      if (named && named.department !== 'operations') return fail(`「${named.title}」不归内容创作部。`);
       if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
       if (!project) return fail('用 --project 指明让哪个运营项目写稿。');
       if (freeze && project.state!=='active') return fail('成批委托只接已经启用的项目；此项目须先单独确认启动。');
@@ -2121,12 +2126,12 @@ export class SecretaryAgent {
     if (name === 'topics') {
       const project = findProject(positional[0]);
       if (!project) return fail('找不到项目 ' + (positional[0] ?? '') + '，用 projects 看 id。');
-      if (project.department !== 'operations') return fail(`「${project.title}」不归运营部。`);
+      if (project.department !== 'operations') return fail(`「${project.title}」不归内容创作部。`);
       if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
       const operations = this.config.operations;
-      if (!operations) return fail('运营部还没接上。');
+      if (!operations) return fail('内容创作部还没接上。');
       if (flags.has('day') || flags.has('today')) return fail('选题只读取过去 24 小时，请直接用 topics ' + project.id + '。');
-      const label = `交给运营部出选题：${project.title}`;
+      const label = `交给内容创作部出选题：${project.title}`;
       const ready = this.ready(project);
       if (ready) {
         performed.push({ type: 'topics', projectId: project.id, label, status: 'denied', reason: ready });
@@ -2137,7 +2142,7 @@ export class SecretaryAgent {
       const request = operations.requestTopicRound(project.id);
       if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      return { ok: true, output: '运营部已经接下出选题，会读开跑前 24 小时尚未用于选题的收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
+      return { ok: true, output: '内容创作部已经接下出选题，会读开跑前 24 小时尚未用于选题的收录，列出所有候选并标出推荐。出完会有 [内容创作部汇报]。' };
     }
     // Asking a project that was never started to move on starts it, the same way handing it work does.
     if (name === 'continue') {
@@ -2325,7 +2330,7 @@ export class SecretaryAgent {
     }), ...publications.map(item => {
       const expires = new Date(item.expiresAt).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false });
       return { key: `publication-${item.projectId}-${item.publicationId}`, presentation: this.publicationPresentation(item.projectId,item.publicationId),webOnly:false,
-        text: `运营部·${titles.get(item.projectId) ?? item.projectId}（${item.projectId}）：模拟发布到 ${item.channelId} 等他审批，${expires} 过期。`
+        text: `内容创作部·${titles.get(item.projectId) ?? item.projectId}（${item.projectId}）：模拟发布到 ${item.channelId} 等他审批，${expires} 过期。`
           + `（等他定，汇报 ${item.publicationId}：先用 publication ${item.projectId} ${item.publicationId} 看稿，再用 publish ${item.projectId} ${item.publicationId} approve 或 cancel）` };
     }), ...ideaQuestions];
     if (!items.length) return Promise.resolve(false);
@@ -2508,7 +2513,7 @@ export class SecretaryAgent {
       title:z.string().min(1).max(160).optional()});
     const parsed=fields.length<=2 ? schema.safeParse({projectId:input[0],urls:input.slice(1),title:fields[1]}) : undefined;
     if (!parsed?.success) return this.answerLocalMessage(id,'用法：/写稿 运营项目ID https://链接 [https://链接] | 可选标题。未开稿。');
-    if (!this.config.operations) return this.answerLocalMessage(id,'运营部未接通，未开稿。');
+    if (!this.config.operations) return this.answerLocalMessage(id,'内容创作部未接通，未开稿。');
     const command=this.localCommand(id,'start_draft',words);
     const result=this.config.operations.startDraftFromLinks({...parsed.data,operationId:command.operationId});
     if (result.status!=='accepted') return command.respond(false,

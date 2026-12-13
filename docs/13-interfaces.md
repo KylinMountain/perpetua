@@ -106,3 +106,22 @@ Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验
 ## 存储
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
 完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。
+
+## 讨论室
+
+使用本机 Owner 控制令牌。用户指定想邀请的人，服务端按当前 Owner 核验在岗状态、员工版本、执行工具、互斥身份及项目权限。客户端不能指定回复、执行身份、费用或接纳结果。
+
+| 入口 | 请求与行为 |
+| --- | --- |
+| GET /v1/inbox | designRoster 包含可选员工、执行器、主题和视角。designs 返回讨论摘要及工单链接，只有 decision 进入决定队列。 |
+| POST /v1/designs | source、request、project（可空）、panel。subject 为 idea、content、growth、upkeep 或 product 时走开放讨论。省略 subject 走比较模式。可给 calls 和 hours。开放讨论另给 rounds（1–3）即为研讨室第二版，calls 至少为人数 + 2 + 3 × rounds。按 Owner、项目或独立范围、来源去重，载荷冲突拒绝。 |
+| GET /v1/designs?room=… | 返回一间讨论室的轮次、纪要、人员、阶段、观点和关联工单。用 project=… 可按项目查询。 |
+| POST /v1/designs/actions | room、version、kind。followup 提交 message，replace 提交新 source、request 和 panel。比较模式 decide 还要 revision、issue 和 selection。resume、cancel 不接受额外字段。历史研发授权走原 authorize 和 withdraw，不能用于新成员列表。 |
+| POST /v1/designs/actions（研讨室） | note（source、message）插话；call（source、seats 1–2 个讨论者座位号、可选 message）点名；wrap（source）收尾。这三种不需要 version，按 source 去重，载荷不同则拒绝。pause、continue 需要 version。plan（version、revision、source、plan 类型、brief）从当前纪要写方案；revisePlan（version、plan、digest、source、message）要求修改最新版；confirmPlan（plan、digest、review 7–180 天，默认 30）只确认通过复核的最新版并定复盘日。review（version、plan）对已确认方案开一轮复盘，重复请求不另开。plan 可加 second（布尔）要求第二位复核人，技术 RFC 和阶段计划默认为是。lesson（employee、memory、verdict=confirm|void）确认或作废一条复盘经验，重复请求幂等。公开回应可返回 pass=true 表示无新增。 |
+| POST /v1/designs/tickets | room、version、revision、kind（lab、engineering 或 operations）、project、projectVersion、title、brief、criteria、confirmed=true。仅 lab 另需 units（1–20）。确认后返回 ticket。 |
+
+panel 每项包含 id、version、kind 和 focus，均取自名册。第一位主持，其余独立发言。开放模式 2–5 人，比较模式 3 人。旧版 reviewers 与 panel 互斥。任务标题最多 160 字，说明最多 1700 字，交付要求最多 1000 字。调研需求和想法同时提交，失败一起回滚。研发在异步准备后再核验一次。每个来源轮次、每种类型只转出一单。重放完全相同的确认返回原工单号，不重复调用部门。
+
+研讨室的 design_work.floor 记录本轮公开回应进度、点名队列、暂停和待答问题。discussion_notes 保存用户插话、点名、收尾和方案修改要求，带原始 source 和在共享记录中的位置。discussion_plans 保存方案类型、要求、来源纪要版本、已确认的版本摘要、复盘日、复盘轮次和复盘结论；复盘轮真正收尾后，纪要的 lessons 才按座位写入 employee_memories（confidence=unverified，sourceRef 为 discussion:<room>:<plan>，一年有效）；确认时以 confidence=verified 的新记录取代，作废时撤回并清空正文；复盘日、复盘轮次、结论和复核人在 workshopReviewMigration 中以重建表方式新增；reviewed 只在复盘真正收尾时写入，确认新版本时清空；已邀请成员的会议只校验员工身份和版本，执行工具在每次调用时按员工档案或所属环节重新解析；方案各版和复核是 design_turns 中的执行回执，复核绑定版本摘要。GET 返回 workshop、rounds[].record、rounds[].board 和 plans（各版、复核、状态、Markdown）。
+
+design_work 的 project 可空，独立话题有独立的唯一索引。discussion_rounds 保存每轮问题和版本，design_turns 用执行尝试绑定回复。discussion_handoffs 保存转单载荷和目标单号。新工作台按用户确认创建业务记录，不修改历史轮次。进程退出、模型回复、业务接纳分别判断。旧有比较流程的研发授权和交接记录继续保留。

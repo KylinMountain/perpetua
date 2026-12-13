@@ -27,7 +27,7 @@ export function engineeringIssueStatus(state: string, waitReason?: string | null
   return issueView(engineeringStatus[state] ?? 'in_progress', observingDsh ?? engineeringNotes[state]);
 }
 
-// 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
+// 内容创作部: one 公众号 draft, from its job, its upload decision and any cancellation.
 export type DraftFacts = { draftState: string | null; draftDetail?: string | null; stage?: string | null; jobState?: string | null;
   jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
   /** article_links has the public article: it went out, which is Done (docs/29-tickets.md §8). */
@@ -65,7 +65,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
     ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
     turnRunning: true,
   };
-  if (facts.checkingDsh) return issueView('blocked', '运营部仍在核对 DSH 会话是否已停');
+  if (facts.checkingDsh) return issueView('blocked', '内容创作部仍在核对 DSH 会话是否已停');
   if (facts.dshEnded) return issueView('blocked', 'DSH 已结束，结果待确认');
   if (jobState==='running' && facts.nativePhase==='launch_committed') return issueView('todo','已登记启动，等执行器确认');
   if (jobState==='running' && facts.nativePhase==='unknown') return issueView('blocked','执行情况不明，待核对原尝试');

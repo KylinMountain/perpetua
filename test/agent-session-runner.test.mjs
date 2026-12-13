@@ -328,16 +328,16 @@ test('a moved operations directory gets a distinct DSH title without moving olde
     rename:async(target,title)=>{
       assert.deepEqual(target,{workspaceId:'new-operations-workspace'});
       names.push(title);
-      if(title==='运营部·公众号')throw new Error('dsh workspace/rename: title_taken');
+      if(title==='内容创作部·公众号')throw new Error('dsh workspace/rename: title_taken');
     },
     moveWorktreeSession:async()=>{assert.fail('history must not move');},
     prompt:async sessionId=>({sessionId,text:'稿件结果'})};
   const req={agent:{kind:'dsh',bin},mode:'writer',cwd,prompt:'Write.',connectDesktop:async()=>desktop,
-    turn:{workspaceTitle:'运营部·公众号',disambiguateWorkspaceTitle:true}};
+    turn:{workspaceTitle:'内容创作部·公众号',disambiguateWorkspaceTitle:true}};
   assert.equal((await runAgentSession(req)).receipt.nativeWorkspaceId,'new-operations-workspace');
   assert.equal((await runAgentSession(req)).text,'稿件结果');
-  assert.equal(names[0],'运营部·公众号');
-  assert.match(names[1],/^运营部·公众号（目录 [0-9a-f]{8}）$/);
+  assert.equal(names[0],'内容创作部·公众号');
+  assert.match(names[1],/^内容创作部·公众号（目录 [0-9a-f]{8}）$/);
   assert.deepEqual(names.slice(2),names.slice(0,2),'retrying in the same directory keeps the same name');
   names.length=0;
   await runAgentSession({...req,turn:{...req.turn,sessionId:'new-content-session'}});

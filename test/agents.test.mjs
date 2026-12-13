@@ -180,7 +180,7 @@ test('the operations department runs whichever agent the Owner picked for each s
     } });
   const dshRound = await viaDsh.topicRound('wechat');
   assert.equal(dshRound.status, 'recorded');
-  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /渠道运营（DSH） 读了/);
+  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /方宁（DSH） 读了/);
   assert.deepEqual(used.at(-1), ['topics', 'dsh']);
   withDsh.assign({ role: 'operations.topics', agent: 'codex' });
 
@@ -206,7 +206,7 @@ test('agent settings are read and changed over the control API', async t => {
   assert.equal(changed.roles.find(role => role.role === 'engineering').agent, 'claude');
   assert.equal((await post('/agents/assignments', { role: 'secretary', agent: 'gpt' })).status, 400);
   assert.deepEqual(overview.callLimits.map(item => [item.department, item.dailyLimit, item.usedToday]),
-    [['secretary', null, 0], ['engineering', null, 0], ['operations', null, 0], ['lab', null, 0]], 'no call is capped until the Owner sets a limit');
+    [['secretary', null, 0], ['engineering', null, 0], ['operations', null, 0], ['lab', null, 0], ['business', null, 0]], 'no call is capped until the Owner sets a limit');
   const limited = await (await post('/agents/call-limits', { department: 'secretary', dailyLimit: 20 })).json();
   assert.equal(limited.callLimits.find(item => item.department === 'secretary').dailyLimit, 20);
   const labLimited = await (await post('/agents/call-limits', { department: 'lab', dailyLimit: 0 })).json();
@@ -257,4 +257,19 @@ test('headless DSH runs use the providers and default model picked in the deskto
   await mkdir(join(home, 'profiles', 'desktop'), { recursive: true });
   await writeFile(join(home, 'profiles', 'desktop', 'cordis.patch.yml'), '# comment\n' + ui + providers + model('gateway'));
   assert.equal(dshPatch(home), dshCredentialsPatch + providers + model('gateway'));
+});
+
+test('a stand-in tool counts as usable only with an unexhausted quota reading on record', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let used = 99;
+  const roster = new AgentRoster(storage.db, 'owner', { bins: { codex: '/fixture/codex', claude: '/fixture/claude', dsh: '/fixture/dsh' },
+    readQuota: async () => ({ observedAt: Date.now(), windows: [{ label: '5 小时', usedPercent: used, resetsAt: null }] }) });
+  assert.equal(roster.looksUsable('dsh'), true, 'DSH has no quota API');
+  assert.equal(roster.looksUsable('codex'), false, 'no reading yet is not evidence of quota');
+  await roster.refreshQuotas(true, ['codex']);
+  assert.equal(roster.looksUsable('codex'), false, 'an exhausted reading keeps Codex out of stand-in duty');
+  used = 10;
+  await roster.refreshQuotas(true, ['codex']);
+  assert.equal(roster.looksUsable('codex'), true);
 });

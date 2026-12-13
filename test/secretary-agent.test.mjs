@@ -172,16 +172,16 @@ test('asking for topics starts a quiet 运营 project and leaves a request the d
   secretary.say('有什么题可写，我打算写一篇公众号');
   replies.push(async tool => {
     for (const args of [['topics', 'alpha'], ['topics', 'gamma', '--day', '2026-12-03'], ['topics', 'gamma']]) outputs.push(await tool(...args));
-    return '交给运营部出题了，出完给你看全部候选。';
+    return '交给内容创作部出题了，出完给你看全部候选。';
   });
   await secretary.answerNext();
   assert.deepEqual(outputs.map(item => item.code), [1, 1, 0]);
-  assert.match(outputs[0].out, /不归运营部/);
+  assert.match(outputs[0].out, /不归内容创作部/);
   assert.match(outputs[1].out, /只读取过去 24 小时/);
   assert.match(outputs[2].out, /列出所有候选并标出推荐/);
   assert.deepEqual(requests, [['gamma', undefined]], 'the request is durable, so the reply can be immediate');
   assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is started first');
-  assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给运营部出选题：GAMMA', 'done']]);
+  assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给内容创作部出选题：GAMMA', 'done']]);
 });
 
 test('topics --today tells the Owner how to request the rolling window', async t => {
@@ -514,7 +514,7 @@ test('a spoken writing brief does not require a link or a new topic round', asyn
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
 });
 
-test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {
+test('the secretary sees 内容创作部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {
   const drafts = [
     { projectId: 'gamma', directiveId: 'draft-review', detail: '《读书笔记》', status: 'in_review', statusLabel: 'In Review', statusNote: '审完了，等你定' },
     { projectId: 'gamma', directiveId: 'draft-upload', detail: '《周报》', status: 'blocked', statusLabel: 'Blocked', statusNote: '上传失败' },
@@ -535,7 +535,7 @@ test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven 
   const ideas = await context('ideas.md');
   assert.match(ideas, /"statusLabel":"In Review"/); assert.match(ideas, /"statusLabel":"Backlog"/);
   const instructions = await readFile(join(workspace, 'AGENTS.md'), 'utf8');
-  assert.match(instructions, /实验室想法和运营部稿子用同样的状态/);
+  assert.match(instructions, /实验室想法和内容创作部稿子用同样的状态/);
   assert.doesNotMatch(instructions, /idea-review/);
   assert.equal(await secretary.speakNext(), true);
   const spoken = secretary.messages().at(-1).text;
@@ -549,7 +549,7 @@ test('a stuck draft is picked back up from what was already written', async t =>
     writerExitWithoutPackage: () => false, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
     retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
     draftTurnsStopped: async draftId => { asked.push(draftId); return draftId === 'draft-2' ? { stopped: true }
-      : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完运营部会接着走。' : undefined }; } };
+      : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完内容创作部会接着走。' : undefined }; } };
   const { secretary, replies } = await setup(t, { operations });
   const outputs = [];
   secretary.say('那篇卡住的接着走吧');
@@ -566,7 +566,7 @@ test('a stuck draft is picked back up from what was already written', async t =>
   assert.deepEqual(retried.map(item => item.slice(0, 2)), [['draft-1', false], ['gone', false], ['draft-2', true], ['draft-3', true]],
     'the department checks for itself whether the last writer turn stopped; the 老板 is not asked');
   assert.deepEqual(asked, ['draft-1', 'gone', 'draft-2'], 'his own word that it stopped needs no check');
-  assert.match(retried[2][2], /运营部核对了上一轮/);
+  assert.match(retried[2][2], /内容创作部核对了上一轮/);
 });
 
 test('the Owner asks for a revision in his own words and the writer gets them', async t => {
@@ -905,7 +905,7 @@ test('urgent notifications bypass a waiting brief and keep their place across re
   assert.equal(await secretary.notifyNext(), false, 'a brief waits for its paragraph');
   report('alpha', { kind: 'risk', urgency: 'now', summary: '发布主机连不上了。' });
   assert.equal(await secretary.notifyNext(), true);
-  assert.deepEqual(notices, [['运营部有急事', '发布主机连不上了。']]);
+  assert.deepEqual(notices, [['内容创作部有急事', '发布主机连不上了。']]);
   const restarted = new SecretaryAgent(storage.db, kernel, 'owner', {
     now: () => clock.value, workspace, agent: () => ({ kind: 'dsh', bin: '/bin/dsh' }),
     notify: async (title, body) => { notices.push([title, body]); },
@@ -918,7 +918,7 @@ test('urgent notifications bypass a waiting brief and keep their place across re
   assert.match(prompts[0], /全部 2 条汇报/);
   assert.match(prompts[0], /先一句话说一共几件.*一件不漏/);
   assert.match(prompts[0], /你不替他决定/);
-  assert.match(prompts[0], /\[运营部·GAMMA\] 《DSH》写好了，要推送吗？（等他定，汇报 r-\d+：publish=推送，代价 无，部门推荐；hold=先不发，代价 无）/);
+  assert.match(prompts[0], /\[内容创作部·GAMMA\] 《DSH》写好了，要推送吗？（等他定，汇报 r-\d+：publish=推送，代价 无，部门推荐；hold=先不发，代价 无）/);
   const said = secretary.messages().at(-1);
   assert.deepEqual([said.origin, said.text], ['event', '早报：2 条汇报'],
     'the brief is said in the conversation, where he can answer it');
@@ -1035,7 +1035,7 @@ for (const kind of ['decision', 'stalled', 'result']) {
       now: () => clock.value, workspace, agent: () => undefined, notify,
     });
     assert.equal(await restarted.notifyNext(), true);
-    assert.deepEqual(accepted, [[kind === 'result' ? '运营部有急事' : '运营部需要你定一件事', '新的进展。']]);
+    assert.deepEqual(accepted, [[kind === 'result' ? '内容创作部有急事' : '内容创作部需要你定一件事', '新的进展。']]);
     const delivered = restarted.notificationDeliveries()[0];
     assert.deepEqual([delivered.state, delivered.attempts, delivered.suppressionReason, delivered.acceptedAt],
       ['accepted', 2, null, clock.value]);
@@ -1063,7 +1063,7 @@ test('an urgent notification can be accepted while the secretary model is still 
   await started;
   report('alpha', { kind: 'risk', urgency: 'now', summary: '主机断线。' });
   assert.equal(await secretary.notifyNext(), true);
-  assert.deepEqual(notices, [['运营部有急事', '主机断线。']]);
+  assert.deepEqual(notices, [['内容创作部有急事', '主机断线。']]);
   assert.equal(await secretary.notifyNext(), false, 'the brief itself still waits for the model');
   release();
   assert.equal(await writing, true);
@@ -1164,7 +1164,7 @@ test('quiet hours the Owner asks for are really set, and nothing pops up during 
   clock.value = at('2026-12-02T12:00:00Z'); // 20:00 in Shanghai
   report('alpha', { kind: 'risk', urgency: 'now', summary: '发布主机连不上了。' });
   assert.equal(await secretary.notifyNext(), true);
-  assert.deepEqual(notices, [['运营部有急事', '发布主机连不上了。']]);
+  assert.deepEqual(notices, [['内容创作部有急事', '发布主机连不上了。']]);
   storage.db.prepare("INSERT INTO secretary_feed(owner_id,kind,created_at,body) VALUES ('owner','immediate',?,'[]')").run(clock.value);
   clock.value = at('2026-12-02T15:00:00Z'); // 23:00 in Shanghai
   storage.db.prepare("INSERT INTO secretary_feed(owner_id,kind,created_at,body) VALUES ('owner','immediate',?,?)")
@@ -1187,13 +1187,13 @@ test('a decision that needs the Owner now is put to him in conversation, and his
   assert.equal(await secretary.speakNext(), true);
   assert.equal(await secretary.speakNext(), false, 'each report is raised once');
   assert.equal(secretary.messages().filter(item => item.origin === 'department').length, 1, 'waiting reports are raised together');
-  assert.match(secretary.messages().at(-1).text, /\n运营部·BETA（beta）：发布主机连不上了。$/);
-  replies.push('运营部问 DSH 那篇推不推送，部门推荐推送。推吗？');
+  assert.match(secretary.messages().at(-1).text, /\n内容创作部·BETA（beta）：发布主机连不上了。$/);
+  replies.push('内容创作部问 DSH 那篇推不推送，部门推荐推送。推吗？');
   assert.equal(await secretary.answerNext(), true);
-  assert.match(prompts[0], new RegExp('\\[部门汇报\\] 运营部·ALPHA（alpha）：《DSH》写好了，要推送吗？（等他定，汇报 ' + reportId + '：publish=推送'));
+  assert.match(prompts[0], new RegExp('\\[部门汇报\\] 内容创作部·ALPHA（alpha）：《DSH》写好了，要推送吗？（等他定，汇报 ' + reportId + '：publish=推送'));
   const asked = secretary.messages().at(-1);
   assert.equal(asked.origin, 'department');
-  assert.match(asked.reply, /^运营部问 DSH 那篇推不推送，部门推荐推送。推吗？/);
+  assert.match(asked.reply, /^内容创作部问 DSH 那篇推不推送，部门推荐推送。推吗？/);
   assert.equal(asked.presented[0].subjectId, reportId, 'the displayed question persists its exact source');
 
   // The same session carries on: his short answer is understood from the question before it.
@@ -1257,7 +1257,7 @@ test('simulated publications and notification retries are asked and answered in 
   assert.equal(await secretary.speakNext(), false, 'each is raised once');
   const raised = secretary.messages().at(-1).text;
   assert.doesNotMatch(raised, /job-1|修复导出/);
-  assert.match(raised, /运营部·GAMMA（gamma）：模拟发布到 fixture-web 等他审批.*publication gamma send-1/);
+  assert.match(raised, /内容创作部·GAMMA（gamma）：模拟发布到 fixture-web 等他审批.*publication gamma send-1/);
   assert.match(raised, /publish gamma drop-1 approve 或 cancel）\n.*publish gamma send-1 approve 或 cancel）$/);
   replies.push('两份模拟发布等你决定。');
   assert.equal(await secretary.answerNext(), true, 'first show the frozen questions without acting on a department event');

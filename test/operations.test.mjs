@@ -3187,7 +3187,7 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
   choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
   const draft = operations.overview().drafts[0], taskRef = 'draft:' + draft.directiveId;
-  assert.match(writerTurn.workspaceTitle, /^运营部·/, 'the DSH app shows the department as its own workspace');
+  assert.match(writerTurn.workspaceTitle, /^内容创作部·/, 'the DSH app shows the department as its own workspace');
   assert.match(writerTurn.title, /^写稿：/);
   assert.equal(operations.retryDraft(draft.directiveId), false);
   assert.equal((await operations.requestReview({ draftId: draft.directiveId })).reason, 'draft_execution_requires_reconciliation');
@@ -3383,7 +3383,7 @@ for (const complete of [true, false]) {
     const session = () => config.workspaces.sessions({ taskRef })[0];
     clock.value += 91 * 60_000;
     assert.equal(await operations.writeChosenDrafts(), false);
-    assert.equal(draft().statusNote, '运营部仍在核对 DSH 会话是否已停');
+    assert.equal(draft().statusNote, '内容创作部仍在核对 DSH 会话是否已停');
     assert.equal(session().state, 'unknown');
     assert.equal(job().state, 'blocked');
     assert.equal(draft().directory, initial.directory);
@@ -3407,7 +3407,7 @@ for (const complete of [true, false]) {
       assert.notEqual(draft().directory, initial.directory);
       const reports = kernel.departmentReports('owner', 0).filter(report => report.factKey.startsWith('wechat-draft-retry-'));
       assert.equal(reports.length, 1);
-      assert.match(reports[0].summary, /运营部确认上一轮结束后/);
+      assert.match(reports[0].summary, /内容创作部确认上一轮结束后/);
       assert.doesNotMatch(reports[0].summary, /按老板要求/);
       assert.deepEqual([writes, reviews.length], [1, 0]);
     }
@@ -3706,7 +3706,7 @@ test('restart does not relaunch a native DSH review whose exit remains unknown',
   assert.equal(await restored.writeChosenDrafts(), false);
   assert.equal(reviewCalls, 1);
   const draft = restored.overview().drafts[0];
-  assert.equal(draft.statusNote, '运营部仍在核对 DSH 会话是否已停');
+  assert.equal(draft.statusNote, '内容创作部仍在核对 DSH 会话是否已停');
   running = false;
   run.clock.value += 61_000;
   assert.equal(await restored.writeChosenDrafts(), true);
