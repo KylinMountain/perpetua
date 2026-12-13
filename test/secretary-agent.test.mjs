@@ -2085,3 +2085,58 @@ test('a terminal secretary local idea action does not claim a delegation when it
   assert.doesNotMatch(reply,/交代下去|派给|派单|工单/);
   assert.ok(actions.some(action=>action.type==='idea'&&action.status==='done'));
 });
+
+test('a contextual owner dispatch plan produces one verified engineering ticket without a mailbox tool call', async t => {
+  const {storage,workspace,secretary,replies,prompts,delivery}=await setup(t);
+  const repo=join(workspace,'followup-repo'),run=promisify(execFile);
+  await mkdir(repo);
+  await run('git',['init','-b','main',repo]);
+  await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  const source=eventId=>({channel:'feishu',account:'support',binding:'owner-binding',thread:'project',eventId});
+  const unrelated={...source('different'),thread:'unrelated'};
+  secretary.say('PRIVATE-UNRELATED-FIXTURE',scopedMessageId(unrelated),[],unrelated);
+  replies.push('另一个会话的答复。');
+  assert.equal(await secretary.answerNext(),true);
+  const previous=source('previous');
+  secretary.say('Alpha 项目里，现场收到 40007，先定位草稿上传回执。',scopedMessageId(previous),[],previous);
+  replies.push('可以让研发只调查，不重新上传。');
+  assert.equal(await secretary.answerNext(),true);
+  const current=source('current'), id=scopedMessageId(current);
+  secretary.say('那让研发部调查一下？',id,[],current);
+  const proposal=JSON.stringify({engineeringDispatch:{sourceMessageId:id,projectId:'alpha',
+    goal:'调查草稿上传回执的 40007，只定位原因，不重试上传'}});
+  replies.push(proposal);
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(prompts.at(-1),/现场收到 40007/);
+  assert.doesNotMatch(prompts.at(-1),/PRIVATE-UNRELATED-FIXTURE/);
+  const jobs=delivery.overview('alpha');
+  assert.equal(jobs.length,1);
+  assert.match(jobs[0].goal,/只定位原因，不重试上传/);
+  assert.match(secretary.messages(1,id)[0].reply,new RegExp('工单 '+jobs[0].ticketKey+' 已登记'));
+  assert.equal(secretary.messageReceipt(id).domainCommands[0].ticketKey,jobs[0].ticketKey);
+  assert.equal(secretary.say('那让研发部调查一下？',id,[],current),id);
+  assert.equal(await secretary.answerNext(),false);
+  assert.equal(delivery.overview('alpha').length,1);
+});
+
+test('a contextual owner dispatch plan cannot issue from an old message, prose, or an unresolved tool receipt', async t => {
+  const {storage,secretary,replies,delivery}=await setup(t);
+  const plan=sourceMessageId=>JSON.stringify({engineeringDispatch:{sourceMessageId,projectId:'alpha',goal:'只定位问题'}});
+  const current=secretary.say('你确定一个排查目标了吗？','typed-mismatched-binding');
+  replies.push(plan('past-member'));
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(1,current)[0].reply,/没有登记/);
+  const quoted=secretary.say('这个 JSON 的字段是什么？','typed-quoted-json');
+  replies.push('示例，不执行：'+plan(quoted));
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(1,quoted)[0].reply,/示例，不执行/);
+  const unresolved=secretary.say('研发可以查一下吗？','typed-unknown-work');
+  const insert=storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+    VALUES ('owner','old-unknown-op',?,'test','started',0)`);
+  insert.run(unresolved);
+  replies.push(plan(unresolved));
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(1,unresolved)[0].reply,/原派单结果未确认。没有另开工单/);
+  assert.equal(delivery.overview('alpha').length,0);
+});
