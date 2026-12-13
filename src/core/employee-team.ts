@@ -107,9 +107,10 @@ export class EmployeeTeam {
           WHERE d.owner_id=? AND d.role=? AND e.name=? AND NOT EXISTS (SELECT 1 FROM employee_profile_events v
             WHERE v.owner_id=e.owner_id AND v.employee_id=e.id AND v.kind='profile_updated')`).get(this.owner,item.role,item.title);
         if (!current) continue;
-        this.db.prepare('UPDATE employees SET name=?,version=version+1,updated_at=? WHERE owner_id=? AND id=? AND version=?')
+        // The name is presentation only. Keeping the version leaves in-flight guards and meeting seats valid;
+        // the rename cannot repeat because the name no longer equals the role title.
+        this.db.prepare('UPDATE employees SET name=?,updated_at=? WHERE owner_id=? AND id=? AND version=?')
           .run(item.name,now,this.owner,current.id,current.version);
-        this.event(String(current.id),Number(current.version)+1,'default_named',{ role:item.role,from:item.title });
       }
       for (const item of defaultTeams) {
         const employee = this.db.prepare('SELECT employee_id FROM employee_role_defaults WHERE owner_id=? AND role=?')

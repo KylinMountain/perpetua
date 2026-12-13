@@ -2835,13 +2835,13 @@ function planView(row,plan) {
   if(plan.markdown) tools.append(button('导出 Markdown',()=>downloadText(latest.plan.title.replace(/[\\/:*?"<>|]/g,'_').slice(0,60)+'.md',plan.markdown),'secondary small'));
   if(plan.status==='passed') tools.append(button('确认此版',()=>approve('确认第 '+latest.number+' 版方案？30 天后提醒复盘。确认不会启动执行。',
     ()=>mutation('/v1/designs/actions',{kind:'confirmPlan',room:row.room,plan:plan.id,digest:latest.digest,review:30},'方案已确认，30 天后复盘。'))));
-  if(plan.confirmed && !plan.outcome && !plan.reviewing) {
+  if(plan.confirmed && !plan.reviewed && !plan.reviewing) {
     tools.append(node('small','复盘日 '+new Date(plan.reviewAt).toLocaleDateString(),plan.reviewDue?'ws-due':'muted'));
     if(row.stage==='concluded' && !row.error) tools.append(button(plan.reviewDue?'开始复盘':'提前复盘',()=>approve('召集原班成员复盘这项决定？会读取当前项目记录，结论记入成员经验。',
       ()=>mutation('/v1/designs/actions',{kind:'review',room:row.room,version:row.version,plan:plan.id},'已开始复盘。')),plan.reviewDue?'':'secondary small'));
   }
   if(plan.reviewing) tools.append(node('small','复盘中','muted'));
-  if(plan.outcome) card.append(node('p','复盘结论 · '+plan.outcome,'thought-next'));
+  if(plan.outcome) card.append(node('p',(plan.reviewed?'复盘结论 · ':'上次复盘结论 · ')+plan.outcome,'thought-next'));
   if(plan.lessons?.length) {
     // Lessons are a model's judgment until the owner confirms them; voided ones are forgotten.
     const box=node('div',undefined,'ws-lessons');

@@ -451,3 +451,91 @@ test('an architecture RFC gets a second independent reviewer, and so does an exp
   await f.drain();
   assert.deepEqual(f.get(room).plans[2].reviewers,[4,3]);
 });
+
+// Fixes for the code review of 1e2a823.
+test('changing a department tool keeps the room usable and the next call uses the new tool',async t=>{
+  const tools={engineering:'codex'};
+  const f=await fixture(t,answer([]),(preferred)=>({kind:preferred ?? tools.engineering,bin:'fixture'}));
+  const room=f.open({panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  assert.equal(f.get(room).stage,'concluded');
+  tools.engineering='claude';
+  const row=f.get(room);
+  assert.equal(row.error,null,'a concluded room is not frozen by a settings change');
+  f.service.act({kind:'followup',room,version:row.version,message:'换个角度'});
+  await f.drain();
+  assert.equal(f.get(room).stage,'concluded');
+  assert.equal(f.calls.at(-1).agent.kind,'claude');
+});
+
+test('an interrupted review is not stuck, and a re-confirmed version gets its own review',async t=>{
+  let reviews=0;
+  const {f,room,plan}=await reviewedRoom(t,call=>call.stage==='summary' && call.prompt.includes('决策复盘') ?
+    {...said.summary,takeaway:'第 '+(++reviews)+' 次复盘',lessons:[{seat:0,text:'经验 '+reviews}]} : undefined);
+  let row=f.get(room);
+  assert.equal(row.plans[0].reviewing,true);
+  assert.equal(row.plans[0].reviewDue,false);
+  await f.drain();
+  row=f.get(room);
+  assert.equal(row.plans[0].reviewed,true);
+  assert.equal(row.plans[0].reviewing,false);
+  // Revise and re-confirm: a new decision with a new review date and a review that writes fresh lessons.
+  f.service.act({kind:'followup',room,version:row.version,message:'再讨论一次'});
+  await f.drain();
+  row=f.get(room);
+  f.service.act({kind:'plan',room,version:row.version,revision:row.revision,source:'p2',plan:'product'});
+  await f.drain();
+  const second=f.get(room).plans[1];
+  f.service.act({kind:'confirmPlan',room,plan:second.id,digest:second.versions.at(-1).digest,review:7});
+  f.now+=8*86400000;
+  assert.equal(f.get(room).plans[1].reviewDue,true);
+  f.service.act({kind:'review',room,version:f.get(room).version,plan:second.id});
+  await f.drain();
+  assert.equal(f.get(room).plans[1].outcome,'第 2 次复盘');
+  assert.deepEqual(f.team.memories.recall(f.panel[0].id).map(m=>m.text).sort(),['经验 1','经验 2']);
+  // A cancelled room does not show a review as running forever.
+  const other=await reviewedRoom(t);
+  const live=other.f.get(other.room);
+  other.f.service.act({kind:'cancel',room:other.room,version:live.version});
+  assert.equal(other.f.service.list(undefined,other.room)[0].plans[0].reviewing,false);
+  void plan;
+});
+
+test('a retried plan request returns the plan even after the room moved on',async t=>{
+  const f=await fixture(t,async(call,g)=>call.stage.startsWith('audit')?{accepted:true,issues:[],reason:'ok'}:answer([])(call,g));
+  const room=f.open({panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  const row=f.get(room);
+  const request={kind:'plan',room,version:row.version,revision:row.revision,source:'retry',plan:'product',brief:''};
+  const {plan}=f.service.act(request);
+  await f.drain();
+  assert.equal(f.service.act(request).plan,plan);
+  assert.throws(()=>f.service.act({...request,brief:'别的'}),/source_conflict/);
+});
+
+test('a strategy meeting carries project lessons, and missing feeds are named without denying report figures',async t=>{
+  const f=await fixture(t,answer([]));
+  for(const cmd of [{type:'CreateProject',payload:{title:'KnowLeaf',workspace:'/tmp/kl'}},
+    {type:'ActivateCharter',expectedVersion:1,payload:{purpose:'知识整理',reportIntervalMs:60000}}])
+    f.governance.command(owner,{...cmd,projectId:'kl',commandId:'kl'+cmd.type,version:1});
+  f.team.memories.record({employeeId:f.panel[0].id,projectId:'kl',text:'KnowLeaf 的周更用户最稳定',confidence:'verified',
+    sourceRef:'test',sourceDigest:'b'.repeat(64),validUntil:f.now+86400000});
+  f.open({subject:'strategy',source:'s',panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  const frame=f.calls.find(c=>c.stage==='frame').prompt;
+  assert.ok(frame.includes('【老板确认的经验】KnowLeaf 的周更用户最稳定'));
+  assert.ok(frame.includes('部门汇报里出现的数字可以引用'));
+});
+
+test('a database from the unreleased build that already had review columns still upgrades',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workshop-early-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'early.sqlite');
+  const db=await historicalDatabase(path,(await currentSchemaVersion())-1);
+  db.exec('ALTER TABLE discussion_plans ADD COLUMN review_at INTEGER; ALTER TABLE discussion_plans ADD COLUMN reviewed TEXT; ALTER TABLE discussion_plans ADD COLUMN outcome TEXT;');
+  db.close();
+  const storage=await Storage.open(path);
+  t.after(()=>storage.close());
+  assert.deepEqual(storage.db.prepare('SELECT review_at,reviewed,outcome,reviewers FROM discussion_plans').all(),[]);
+  assert.deepEqual(storage.db.prepare('PRAGMA foreign_key_check').all(),[]);
+});

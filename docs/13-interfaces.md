@@ -122,6 +122,6 @@ SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合�
 
 panel 每项包含 id、version、kind 和 focus，均取自名册。第一位主持，其余独立发言。开放模式 2–5 人，比较模式 3 人。旧版 reviewers 与 panel 互斥。任务标题最多 160 字，说明最多 1700 字，交付要求最多 1000 字。调研需求和想法同时提交，失败一起回滚。研发在异步准备后再核验一次。每个来源轮次、每种类型只转出一单。重放完全相同的确认返回原工单号，不重复调用部门。
 
-研讨室的 design_work.floor 记录本轮公开回应进度、点名队列、暂停和待答问题。discussion_notes 保存用户插话、点名、收尾和方案修改要求，带原始 source 和在共享记录中的位置。discussion_plans 保存方案类型、要求、来源纪要版本、已确认的版本摘要、复盘日、复盘轮次和复盘结论；复盘轮真正收尾后，纪要的 lessons 才按座位写入 employee_memories（confidence=unverified，sourceRef 为 discussion:<room>:<plan>，一年有效）；确认时以 confidence=verified 的新记录取代，作废时撤回并清空正文；复盘日、复盘轮次、结论和复核人在 workshopReviewMigration 中新增；方案各版和复核是 design_turns 中的执行回执，复核绑定版本摘要。GET 返回 workshop、rounds[].record、rounds[].board 和 plans（各版、复核、状态、Markdown）。
+研讨室的 design_work.floor 记录本轮公开回应进度、点名队列、暂停和待答问题。discussion_notes 保存用户插话、点名、收尾和方案修改要求，带原始 source 和在共享记录中的位置。discussion_plans 保存方案类型、要求、来源纪要版本、已确认的版本摘要、复盘日、复盘轮次和复盘结论；复盘轮真正收尾后，纪要的 lessons 才按座位写入 employee_memories（confidence=unverified，sourceRef 为 discussion:<room>:<plan>，一年有效）；确认时以 confidence=verified 的新记录取代，作废时撤回并清空正文；复盘日、复盘轮次、结论和复核人在 workshopReviewMigration 中以重建表方式新增；reviewed 只在复盘真正收尾时写入，确认新版本时清空；已邀请成员的会议只校验员工身份和版本，执行工具在每次调用时按员工档案或所属环节重新解析；方案各版和复核是 design_turns 中的执行回执，复核绑定版本摘要。GET 返回 workshop、rounds[].record、rounds[].board 和 plans（各版、复核、状态、Markdown）。
 
 design_work 的 project 可空，独立话题有独立的唯一索引。discussion_rounds 保存每轮问题和版本，design_turns 用执行尝试绑定回复。discussion_handoffs 保存转单载荷和目标单号。新工作台按用户确认创建业务记录，不修改历史轮次。进程退出、模型回复、业务接纳分别判断。旧有比较流程的研发授权和交接记录继续保留。

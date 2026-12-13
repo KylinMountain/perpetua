@@ -80,11 +80,20 @@ export const workshopMigration = `
   ) STRICT;
 `;
 
-// Decision follow-up and targeted review. A separate step so databases that already ran
-// workshopMigration upgrade in place.
+// Decision follow-up and targeted review. Rebuilt rather than altered so it upgrades both a database
+// that ran workshopMigration and one from an unreleased build that already had review columns;
+// only the columns both shapes share are copied. Storage runs migrations with foreign keys off.
 export const workshopReviewMigration = `
-  ALTER TABLE discussion_plans ADD COLUMN review_at INTEGER;
-  ALTER TABLE discussion_plans ADD COLUMN reviewed TEXT;
-  ALTER TABLE discussion_plans ADD COLUMN outcome TEXT;
-  ALTER TABLE discussion_plans ADD COLUMN reviewers TEXT CHECK(reviewers IS NULL OR json_valid(reviewers));
+  CREATE TABLE discussion_plans_next (
+    owner TEXT NOT NULL, room TEXT NOT NULL, plan TEXT NOT NULL, revision TEXT NOT NULL, kind TEXT NOT NULL,
+    brief TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, confirmed TEXT,
+    review_at INTEGER, reviewed TEXT, outcome TEXT, reviewers TEXT CHECK(reviewers IS NULL OR json_valid(reviewers)),
+    PRIMARY KEY(owner,room,plan), UNIQUE(owner,room,source),
+    FOREIGN KEY(owner,room) REFERENCES design_work(owner,room),
+    FOREIGN KEY(owner,room,revision) REFERENCES discussion_rounds(owner,room,revision)
+  ) STRICT;
+  INSERT INTO discussion_plans_next(owner,room,plan,revision,kind,brief,source,fingerprint,confirmed)
+    SELECT owner,room,plan,revision,kind,brief,source,fingerprint,confirmed FROM discussion_plans ORDER BY rowid;
+  DROP TABLE discussion_plans;
+  ALTER TABLE discussion_plans_next RENAME TO discussion_plans;
 `;

@@ -42,6 +42,12 @@ test('fresh owners receive seven durable identities and three teams, without a l
   assert.deepEqual(first.teams.map(value => value.id),['engineering','lab','operations']);
   assert.equal(first.teams.find(value => value.id === 'lab').memberIds.length,1);
   assert.equal(person(team,'researcher').name,'阿禾');
+  // An untouched default that still carries the old role title is renamed once, without a new version.
+  const researcher=person(team,'researcher');
+  state.storage.db.prepare("UPDATE employees SET name='研究／探索员' WHERE id=?").run(researcher.id);
+  team.initializeDefaults();
+  assert.equal(person(team,'researcher').name,'阿禾');
+  assert.equal(person(team,'researcher').version,researcher.version,'renaming keeps in-flight guards valid');
   state.project('product');
   assert.equal(team.overview().employees.length,8);
   assert.equal(state.storage.db.prepare('SELECT employee_id FROM responsibilities WHERE project_id=?').get('product').employee_id,
