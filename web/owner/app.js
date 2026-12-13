@@ -38,6 +38,16 @@ const reasons = {
   design_missing_researcher:'缺少独立研究员，请在团队设置中指定。',
   design_agent_unavailable:'参与者的执行工具不可用，请检查工具配置。',
   design_source_conflict:'此请求已经登记，不能覆盖原问题。',
+  unsupported_ticket: '目前只支持删除本机单独生成、未对外上传、没有多版目录的稿单。',
+  draft_not_terminal: '稿单还有运行中或待核对的执行，不能删除。',
+  external_effects_present: '稿单已经尝试过对外上传，请先保留记录；不会删除平台内容。',
+  unsafe_draft_directory: '无法验证这是稿单独占的受管目录，没有移动文件。',
+  shared_draft_directory: '这个目录还被其他稿单或会话使用，不能一起删除。',
+  confirmation_changed: '文件或工单状态变了，请重新核对后确认。',
+  ticket_already_archived: '这张稿单已移入恢复区。',
+  unsafe_quarantine_directory: '恢复区路径不安全，未移动稿件。',
+  archive_path_changed: '原目录或恢复路径已变化，操作需要核对。',
+  archive_move_failed: '未确认文件已移入恢复区。请先核对原目录，不能当作已删除。',
   draft_rewrite_busy: '原来的写稿、审稿或同步还在处理。等它结束后再重写。',
   draft_rewrite_unavailable: '当前稿单状态不支持重写，请刷新后核对。',
   draft_already_public: '这篇已公开发表，不能重写覆盖原稿单。',
@@ -2198,9 +2208,11 @@ function renderChannelDrafts(draftId, lifecycle, ready) {
   }
 }
 
-async function trashArticleTicket(ticketKey) {
+async function trashArticleTicket(ticketKey, draftId) {
+  const session = generation;
   const path = '/v1/tickets/' + encodeURIComponent(ticketKey) + '/trash';
   const preview = await request(path);
+  if (session !== generation || selectRoute().draftId !== draftId) return;
   if (preview.status !== 'ready' || typeof preview.confirmation !== 'string') throw new Error('未能核对这张稿单可删除的产物。');
   const files = Number.isInteger(preview.files) ? ' · ' + preview.files + ' 个本地文件' : '';
   approve('删除工单 ' + ticketKey + '「' + preview.title + '」' + files +
@@ -2279,8 +2291,10 @@ function renderArticle(draftId) {
     attemptActions.append(button('从原材料重写', () =>
       approve('从原材料重写《' + title + '》？不参考现稿或旧审稿报告。旧稿保留，新稿不会自动上传或发表。',
         () => post('/v1/operations/rewrite-draft', { draftId, ...(Number.isInteger(job.revision) ? { expectedRevision: job.revision } : {}) })), 'secondary small'));
-    if (job.ticketKey)
-      attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey), 'secondary small'));
+  }
+  if (lifecycle.data && job?.ticketKey && ['complete', 'blocked'].includes(job.state) && !draftExitPending(job)
+      && !draft?.publicationConfirmedAt && !lifecycle.data.pendingUploadCheck && lifecycle.data.publication?.state !== 'publishing') {
+    attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey, draftId), 'secondary small'));
   }
   renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
