@@ -1,3 +1,4 @@
+import { TicketTrash } from './ticket-trash.js';
 import { DesignWork } from './design-work.js';
 import { designAdapter } from './design-adapter.js';
 import { captureDaemonClaudeReviewAuthorization } from './claude-review-auth.js';
@@ -376,7 +377,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       invoke:designAdapter(claude),checkQuota,slots,wake:workTransitions.wake,
       dispatch:(input,accept)=>delivery.dispatch(input,accept)});
     designWork.recover();
-    const control = { ownerId, token, designWork, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
+    const ticketTrash = new TicketTrash(storage.db, governance, ownerId);
+    const control = { ownerId, token, ticketTrash, designWork, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       workStatus: (key: string) => ticketStatus(storage!.db, ownerId, key, Date.now(), {
         draft: draftId => operations.draftStatus(draftId), idea: ideaId => exploration.list(ownerId, ideaId)[0],
       }),

@@ -1,3 +1,4 @@
+import { ticketTrashMigration } from './ticket-trash.js';
 import { designWorkMigration, discussionMigration, workshopMigration, workshopReviewMigration } from './design-work-schema.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -2000,6 +2001,7 @@ const migrations = [
   DROP TABLE department_call_limits;
   ALTER TABLE department_call_limits_next RENAME TO department_call_limits;
   `,
+  ticketTrashMigration,
 ];
 
 export class Storage {

@@ -1709,7 +1709,8 @@ export class Operations {
 
   /** The article as the writer left it, for the Owner to read whatever stage the draft is in. */
   async draftText(draftId: string): Promise<{ name: string; text: string } | undefined> {
-    const draft = this.db.prepare('SELECT project_id,directory FROM operations_drafts WHERE owner_id=? AND directive_id=?')
+    const draft = this.db.prepare(`SELECT project_id,directory FROM operations_drafts d WHERE owner_id=? AND directive_id=?
+      AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=d.owner_id AND z.draft_id=d.directive_id)`)
       .get(this.ownerId, draftId) as { project_id: string; directory: string | null } | undefined;
     if (!draft?.directory) return;
     let root: string;
@@ -1730,7 +1731,8 @@ export class Operations {
   async draftArticle(draftId: string): Promise<{ name: string; text: string; layout: string | null; images: Record<string, string> } | undefined> {
     const article = await this.draftText(draftId);
     if (!article) return;
-    const draft = this.db.prepare('SELECT project_id,directory FROM operations_drafts WHERE owner_id=? AND directive_id=?')
+    const draft = this.db.prepare(`SELECT project_id,directory FROM operations_drafts d WHERE owner_id=? AND directive_id=?
+      AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=d.owner_id AND z.draft_id=d.directive_id)`)
       .get(this.ownerId, draftId) as { project_id: string; directory: string };
     const root = await realpath(this.projectPath(draft.project_id, draft.directory));
     const inside = async (name: string, limit: number) => {
@@ -2196,11 +2198,14 @@ export class Operations {
           WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) END AS actualRuntime
         FROM operations_draft_jobs j JOIN operations_drafts d ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id
         LEFT JOIN operations_draft_assignments a ON a.owner_id=j.owner_id AND a.draft_id=j.draft_id
-        LEFT JOIN engineering_editorial_handoffs h ON h.owner_id=j.owner_id AND h.draft_id=j.draft_id WHERE j.owner_id=? ORDER BY j.updated_at DESC LIMIT 50`).all(this.ownerId),
+        LEFT JOIN engineering_editorial_handoffs h ON h.owner_id=j.owner_id AND h.draft_id=j.draft_id WHERE j.owner_id=?
+        AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=j.owner_id AND z.draft_id=j.draft_id)
+        ORDER BY j.updated_at DESC LIMIT 50`).all(this.ownerId),
       contentReviews: this.db.prepare(`SELECT draft_id AS draftId,review_id AS reviewId,state,agent,package_digest AS packageDigest,
         upload_digest AS uploadDigest,created_at AS createdAt,finished_at AS finishedAt,author_employee_id AS authorEmployeeId,
-        reviewer_employee_id AS reviewerEmployeeId,reviewer_snapshot AS reviewerSnapshot,execution_context AS executionContext,result_json FROM content_reviews
-        WHERE owner_id=? ORDER BY created_at DESC,rowid DESC LIMIT 50`).all(this.ownerId)
+        reviewer_employee_id AS reviewerEmployeeId,reviewer_snapshot AS reviewerSnapshot,execution_context AS executionContext,result_json FROM content_reviews r
+        WHERE owner_id=? AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=r.owner_id AND z.draft_id=r.draft_id)
+        ORDER BY created_at DESC,rowid DESC LIMIT 50`).all(this.ownerId)
         .map(({ result_json, ...row }) => ({ ...row, result: result_json ? JSON.parse(String(result_json)) : null })),
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
@@ -2222,7 +2227,8 @@ export class Operations {
         AND a.project_id=p.project_id AND a.host=p.host WHERE p.owner_id=? ORDER BY p.project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
         uploaded_revision AS uploadedRevision,replaced_revision AS replacedRevision,uploaded_account_id AS uploadedAccountId,
-        created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications WHERE owner_id=?
+        created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications p WHERE owner_id=?
+        AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=p.owner_id AND z.draft_id=p.draft_id)
         ORDER BY created_at DESC,rowid DESC LIMIT 20`).all(this.ownerId).map(row => {
           const draftId = String(row.draftId);
           return { ...row, ...this.draftPublicationView(draftId, row), ...this.channelActor('upload',draftId) };
@@ -2319,7 +2325,8 @@ export class Operations {
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
       LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
       LEFT JOIN operations_publication_confirmations c ON c.owner_id=d.owner_id AND c.draft_id=d.directive_id
-      WHERE d.owner_id=? ${draftId === undefined ? '' : 'AND d.directive_id=?'} ORDER BY d.started_at DESC LIMIT ?`)
+      WHERE d.owner_id=? AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=d.owner_id AND z.draft_id=d.directive_id)
+      ${draftId === undefined ? '' : 'AND d.directive_id=?'} ORDER BY d.started_at DESC LIMIT ?`)
       .all(...(draftId === undefined ? [this.ownerId, limit] : [this.ownerId, draftId, limit]))
       .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, nativePhase, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
         canConfirmPublication: Boolean(canConfirmPublication && !publicArticle && row.publicationConfirmedAt === null),
@@ -2886,7 +2893,8 @@ export class Operations {
 
   private job(draftId: string): DraftJob | undefined {
     const row = this.db.prepare(`SELECT j.*,d.directory,d.project_id FROM operations_draft_jobs j JOIN operations_drafts d
-      ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id WHERE j.owner_id=? AND j.draft_id=?`)
+      ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id WHERE j.owner_id=? AND j.draft_id=?
+      AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=j.owner_id AND z.draft_id=j.draft_id)`)
       .get(this.ownerId, draftId) as DraftJob | undefined;
     return row ? { ...row, originalDirectory: row.directory, directory: this.projectPath(row.project_id, row.directory) } : undefined;
   }

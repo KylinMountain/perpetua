@@ -42,7 +42,8 @@ function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: nu
     LEFT JOIN operations_draft_assignments da ON t.record_kind='draft' AND da.owner_id=t.owner_id AND da.draft_id=t.record_id
     LEFT JOIN operations_draft_jobs dj ON t.record_kind='draft' AND dj.owner_id=t.owner_id AND dj.draft_id=t.record_id
     LEFT JOIN idea_explorations x ON t.record_kind='exploration' AND x.owner_id=t.owner_id AND x.id=t.record_id
-    WHERE t.owner_id=? AND NOT coalesce((${inactiveEngineeringOffer}),0)
+    WHERE t.owner_id=? AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=t.owner_id AND z.ticket_key=t.key)
+      AND NOT coalesce((${inactiveEngineeringOffer}),0)
       ${key === undefined ? '' : 'AND t.key=?'}`).all(owner, now, ...(key === undefined ? [] : [key])) as Array<Record<string, string | number | null>>;
   const drafts = new Map((sources.drafts ?? []).map(draft => [draft.directiveId, draft]));
   const ideas = new Map((sources.ideas ?? []).map(idea => [idea.id, idea]));
