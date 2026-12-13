@@ -2087,13 +2087,18 @@ test('a terminal secretary local idea action does not claim a delegation when it
 });
 
 test('a contextual owner dispatch plan produces one verified engineering ticket without a mailbox tool call', async t => {
-  const {storage,workspace,secretary,replies,prompts,delivery}=await setup(t);
+  const {storage,workspace,secretary,replies,prompts,delivery,clock}=await setup(t);
   const repo=join(workspace,'followup-repo'),run=promisify(execFile);
   await mkdir(repo);
   await run('git',['init','-b','main',repo]);
   await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
   storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
   const source=eventId=>({channel:'feishu',account:'support',binding:'owner-binding',thread:'project',eventId});
+  const old=source('old');
+  secretary.say('OLD-SAME-THREAD-EXPIRED-FIXTURE',scopedMessageId(old),[],old);
+  replies.push('这是较早的另一件事。');
+  assert.equal(await secretary.answerNext(),true);
+  clock.value+=61*60_000;
   const unrelated={...source('different'),thread:'unrelated'};
   secretary.say('PRIVATE-UNRELATED-FIXTURE',scopedMessageId(unrelated),[],unrelated);
   replies.push('另一个会话的答复。');
@@ -2109,7 +2114,7 @@ test('a contextual owner dispatch plan produces one verified engineering ticket 
   replies.push(proposal);
   assert.equal(await secretary.answerNext(),true);
   assert.match(prompts.at(-1),/现场收到 40007/);
-  assert.doesNotMatch(prompts.at(-1),/PRIVATE-UNRELATED-FIXTURE/);
+  assert.doesNotMatch(prompts.at(-1),/PRIVATE-UNRELATED-FIXTURE|OLD-SAME-THREAD-EXPIRED-FIXTURE/);
   const jobs=delivery.overview('alpha');
   assert.equal(jobs.length,1);
   assert.match(jobs[0].goal,/只定位原因，不重试上传/);
@@ -2139,4 +2144,33 @@ test('a contextual owner dispatch plan cannot issue from an old message, prose, 
   assert.equal(await secretary.answerNext(),true);
   assert.match(secretary.messages(1,unresolved)[0].reply,/原派单结果未确认。没有另开工单/);
   assert.equal(delivery.overview('alpha').length,0);
+});
+
+for (const unresolved of [false,true]) test('a contextual owner dispatch plan restart does not reissue a '+(unresolved?'pending':'completed')+' handoff',async t=>{
+  const {storage,workspace,secretary,replies,turns,delivery,restartSecretary}=await setup(t,{track:true});
+  const run=promisify(execFile), repo=join(workspace,'receipt-repo');
+  await mkdir(repo);
+  await run('git',['init','-b','main',repo]);
+  await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  const id=secretary.say('请让 Alpha 研发查一下上传回执','typed-restart');
+  storage.db.exec(`CREATE TEMP TRIGGER typed_lose_reply BEFORE UPDATE OF reply ON secretary_messages
+    WHEN OLD.id='typed-restart' BEGIN SELECT RAISE(ABORT,'fixture after known native output'); END;`);
+  replies.push(()=>{
+    if (unresolved) storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+      VALUES ('owner','unsettled-dispatch',?,'fixture','started',0)`).run(id);
+    return JSON.stringify({engineeringDispatch:{sourceMessageId:id,projectId:'alpha',goal:'核查上传回执'}});
+  });
+  await assert.rejects(secretary.answerNext(),/fixture after known native output/);
+  storage.db.exec('DROP TRIGGER typed_lose_reply;');
+  assert.equal(secretary.messageReceipt(id).replyState,'queued');
+  assert.equal(turns.length,1);
+  const before=delivery.overview('alpha');
+  assert.equal(before.length,unresolved?0:1);
+  const restarted=restartSecretary();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(turns.length,1,'reuse the exact completed model output, not another model run');
+  assert.equal(delivery.overview('alpha').length,before.length);
+  assert.match(restarted.messages(1,id)[0].reply,unresolved?/原派单结果未确认。没有另开工单/
+    :new RegExp('工单 '+before[0].ticketKey+' 已登记'));
 });
