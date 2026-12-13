@@ -3213,7 +3213,8 @@ function paintSeats() {
     item.title=item.getAttribute('aria-label');
     const name=node('span');
     const title=(person.roles??[]).map(r=>memberRoles[r]?.[0]).filter(Boolean)[0];
-    name.append(node('strong',person.name),node('small',[title,person.kind?agents[person.kind]:'工具不可用'].filter(Boolean).join(' · ')));
+    const tool=person.kind?agents[person.kind]+(person.standIn?' · 代 '+agents[person.standIn]:''):'工具不可用';
+    name.append(node('strong',person.name),node('small',[title,tool].filter(Boolean).join(' · ')));
     const face=Roundtable.portrait(Roundtable.faceIndex(person));
     face.classList.add('rt-mini');
     item.append(face,name,node('span',swap?'⇄':taken>=0?'✓':person.kind?'+':'—','roster-sign'));

@@ -38,6 +38,7 @@ import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from 
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
 import { AgentRoster, employeeAgentStep, locateAgent } from './agents.js';
+import type { AgentKind } from './agent-definitions.js';
 import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from '../business/engineering/index.js';
 import { SecretaryAgent } from './secretary-agent.js';
@@ -361,7 +362,13 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       agent:(preferred,role)=>{
         const step=employeeAgentStep[role ?? ''] ?? 'engineering';
         const kind=preferred ?? agents.chosen(step);
-        return kind==='claude' ? (claude ? {kind,bin:claude.bin} : undefined) : agents.agentFor(step,kind);
+        const resolve=(k:AgentKind)=>k==='claude' ? (claude ? {kind:k,bin:claude.bin} : undefined) : agents.agentFor(step,k);
+        // Meetings are text only. When a person's tool has no text path here (Claude Code without the text
+        // adapter), they still take part through a tool that does, rather than dropping out of every meeting.
+        const own=resolve(kind);
+        if(own) return own;
+        const standIn=(['codex','dsh'] as AgentKind[]).filter(k=>k!==kind).map(resolve).find(Boolean);
+        return standIn && {...standIn,standIn:kind};
       },
       invoke:designAdapter(claude),checkQuota,slots,wake:workTransitions.wake,
       dispatch:(input,accept)=>delivery.dispatch(input,accept)});

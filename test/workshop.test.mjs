@@ -580,3 +580,11 @@ test('every meeting seats the business lead and its minutes must answer the mone
   assert.ok(f.calls.find(c=>c.stage==='summary').prompt.includes('business 必填'));
   assert.equal(f.get(room).rounds[0].minutes.business.verdict,'待验证');
 });
+
+test('a person whose tool has no text path here still attends through a labelled stand-in',async t=>{
+  const f=await fixture(t,answer([]),(preferred,role)=>role==='engineer'
+    ? {kind:'codex',bin:'fixture',standIn:'claude'} : {kind:preferred ?? 'dsh',bin:'fixture'});
+  const engineer=f.service.roster().people.find(p=>p.name==='陈墨');
+  assert.deepEqual([engineer.kind,engineer.standIn],['codex','claude']);
+  assert.equal(f.service.roster().people.find(p=>p.name==='林晓').standIn,null);
+});

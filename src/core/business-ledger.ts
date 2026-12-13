@@ -11,7 +11,10 @@ function commits(workspace: string, since: number, now: number): Promise<number 
   const cached = commitCache.get(workspace);
   if (cached && now - cached.at < 10 * 60_000) return Promise.resolve(cached.count);
   return new Promise(resolve => {
-    execFile('git', ['-C', workspace, 'rev-list', '--count', '--no-merges', '--all', '--since=' + new Date(since).toISOString()],
+    // Branches, remotes and tags only: --all also reads other worktrees' HEADs, which may sit in folders
+    // a background service is not allowed to open, and then the whole count fails.
+    execFile('git', ['-C', workspace, 'rev-list', '--count', '--no-merges', '--branches', '--remotes', '--tags',
+      '--since=' + new Date(since).toISOString()],
       { timeout: 3000 }, (error, stdout) => {
         const count = error ? null : Number(String(stdout).trim());
         const value = Number.isFinite(count) ? count : null;

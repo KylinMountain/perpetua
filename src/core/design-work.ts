@@ -112,7 +112,7 @@ type Row = {owner:string;room:string;project:string|null;subject:Subject|null;so
   floor:string|null};
 type Config = {
   db:DatabaseSync; governance:Governance; owner:string; team:EmployeeTeam;
-  agent:(preferred?:AgentKind,role?:string)=>Agent|undefined; invoke:DesignAdapter; checkQuota?:CheckQuota;
+  agent:(preferred?:AgentKind,role?:string)=>(Agent&{standIn?:AgentKind})|undefined; invoke:DesignAdapter; checkQuota?:CheckQuota;
   dispatch:(input:EngineeringDispatchInput,accepted:()=>void)=>Promise<{status:string;reason?:string;ticketKey?:string}>;
   wake?:()=>void; slots?:number; now?:()=>number;
 };
@@ -153,7 +153,10 @@ export class DesignWork {
       WHERE owner_id=? AND status='active' AND name IS NOT NULL ORDER BY created_at,id`).all(this.owner);
     return {
       people:rows.filter(r=>String(r.name).trim() && r.id!==this.owner).map(r=>({
-        id:r.id,name:r.name,version:r.version,kind:this.config.agent((r.runtime ?? undefined) as AgentKind|undefined,(r.role ?? undefined) as string|undefined)?.kind ?? null,
+        id:r.id,name:r.name,version:r.version,...(()=>{
+          const a=this.config.agent((r.runtime ?? undefined) as AgentKind|undefined,(r.role ?? undefined) as string|undefined);
+          return {kind:a?.kind ?? null,standIn:a?.standIn ?? null};
+        })(),
         own:Boolean(r.runtime),
         roles:this.config.team.employee(String(r.id))?.roles ?? [],
       })),
