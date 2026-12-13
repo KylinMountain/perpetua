@@ -1808,18 +1808,6 @@ function topicStatus(report) {
   const facts = articleFacts(draft.directiveId);
   const cancellation = articleCancellation(facts);
   if (cancellation) return [cancellation, 'answered'];
-  const attemptActions = byId('article-attempt-actions');
-  attemptActions.replaceChildren();
-  if (!status && !draft?.publicationConfirmedAt && !lifecycle.data?.pendingUploadCheck
-    && (draft?.state === 'written' || draft?.state === 'failed') && ['complete', 'blocked'].includes(job?.state)
-    && lifecycle.data?.publication?.state !== 'publishing') {
-    attemptActions.append(button('从原材料重写', () =>
-      approve('从原材料重写《' + title + '》？不参考现稿或旧审稿报告。旧稿保留，新稿不会自动上传或发表。',
-        () => post('/v1/operations/rewrite-draft', { draftId, ...(Number.isInteger(job.revision) ? { expectedRevision: job.revision } : {}) })), 'secondary small'));
-    if (job.ticketKey)
-      attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey), 'secondary small'));
-  }
-  renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
   return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= articleSteps.length ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
@@ -2283,6 +2271,18 @@ function renderArticle(draftId) {
   const unavailable = !lifecycle.data;
   const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
   renderChannelDrafts(draftId,lifecycle.data,!status && data?.name === 'final.md' && job?.stage === 'review' && job?.state === 'complete');
+  const attemptActions = byId('article-attempt-actions');
+  attemptActions.replaceChildren();
+  if (!status && !draft?.publicationConfirmedAt && !lifecycle.data?.pendingUploadCheck
+    && (draft?.state === 'written' || draft?.state === 'failed') && ['complete', 'blocked'].includes(job?.state)
+    && lifecycle.data?.publication?.state !== 'publishing') {
+    attemptActions.append(button('从原材料重写', () =>
+      approve('从原材料重写《' + title + '》？不参考现稿或旧审稿报告。旧稿保留，新稿不会自动上传或发表。',
+        () => post('/v1/operations/rewrite-draft', { draftId, ...(Number.isInteger(job.revision) ? { expectedRevision: job.revision } : {}) })), 'secondary small'));
+    if (job.ticketKey)
+      attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey), 'secondary small'));
+  }
+  renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
   byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
