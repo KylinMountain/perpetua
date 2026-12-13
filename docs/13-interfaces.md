@@ -130,4 +130,4 @@ design_work 的 project 可空，独立话题有独立的唯一索引。discussi
 
 `POST /v1/projects/:projectId/product-operations/snapshots` 使用已有 Owner 控制令牌，请求上限 4 KiB。请求是 TradingAgents 只读采集脚本输出的 v1 JSON（`source: "tradingagents.sqlite.v1"`、UTC 毫秒 `capturedAt`、`windowStart`、`newAccounts`、`olderReauthenticated`、`scheduledRules: { active, failed }` 和 `unansweredFeedback`；四个指标可为 `null`）。正常返回 `recorded` 或 `duplicate` 及同一 report ID；缺项目为 404，项目未交接/未启用、快照时间冲突或过时为 409。拒绝额外字段，不允许传摘要、用户数据或控制动作。
 
-`GET /v1/inbox` 的 `productOperations` 提供当前运营产品最新快照、摘要和报告 ID；秘书继续沿用部门报告和既有定期简报。同一快照重放不给秘书发第二条；`null` 显示未知。
+`GET /v1/inbox` 有快照时返回 `productOperations`，提供当前运营产品最新快照、摘要和报告 ID；秘书继续沿用部门报告和既有定期简报。同一快照重放不给秘书发第二条；`null` 显示未知。

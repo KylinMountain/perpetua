@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { productOperationsSnapshot } from '../business/product-operations/snapshot.js';
+import { productOperationsSnapshot } from './product-operations-snapshot.js';
 
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 const title = z.string().min(1).max(160).regex(/\S/).trim();

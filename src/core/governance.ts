@@ -6,7 +6,7 @@ import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
-import { productOperationsFact, productOperationsSnapshot, summarizeProductOperations } from '../business/product-operations/snapshot.js';
+import { productOperationsFact, productOperationsSnapshot, summarizeProductOperations } from './product-operations-snapshot.js';
 import type { DepartmentReport } from './domain.js';
 import type { Storage } from './storage.js';
 import { departmentReports, produceSecretaryBriefs, projectDepartment, projectDirectives, recordDepartmentReport,
@@ -1855,6 +1855,7 @@ export class Governance {
 
   inbox(ownerId: string) {
     const now = this.clock.now();
+    const productOperations = this.latestProductOperations(ownerId);
     return {
       ideas: this.ideas(ownerId).filter(idea => idea.convertedProjectId === null),
       pendingDecisions: pendingOwnerDecisions(this.storage.db, ownerId, now),
@@ -1862,7 +1863,7 @@ export class Governance {
       pendingOwnerMessages: ownerMessages(this.storage.db, ownerId, 0, 100, true, now),
       risks: ownerRiskSnapshot(this.storage.db, ownerId, now),
       latestBriefs: latestProjectBriefs(this.storage.db, ownerId),
-      productOperations: this.latestProductOperations(ownerId),
+      ...(productOperations.length ? { productOperations } : {}),
     };
   }
 
