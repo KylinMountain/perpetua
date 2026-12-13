@@ -16,6 +16,7 @@
 - [Owner 体验](16-owner-experience.md) / [接口与事务](13-interfaces.md)
 - [多 Agent 方案协商与评审](proposals/multi-agent-deliberation.md) / [ADR 011 协商与实施授权](adr/011-design-decisions.md)
 - [员工 daemon 使用指南](employee-operations.md)
+- [产品运营闭环 RFC](proposals/product-operations-loop.md)
 - [秘书与部门](24-secretary-departments.md) / [P6 桌面改版](p6-desktop-v2.md)
 - [个人助手与员工团队设计提案](adr/002-employee-work-orders.md)
 - [秘书接单、部门员工、默认编制、想法探索与持续交付（产品需求与验收）](26-secretary-led-team.md)

@@ -125,3 +125,9 @@ panel 每项包含 id、version、kind 和 focus，均取自名册。第一位�
 研讨室的 design_work.floor 记录本轮公开回应进度、点名队列、暂停和待答问题。discussion_notes 保存用户插话、点名、收尾和方案修改要求，带原始 source 和在共享记录中的位置。discussion_plans 保存方案类型、要求、来源纪要版本、已确认的版本摘要、复盘日、复盘轮次和复盘结论；复盘轮真正收尾后，纪要的 lessons 才按座位写入 employee_memories（confidence=unverified，sourceRef 为 discussion:<room>:<plan>，一年有效）；确认时以 confidence=verified 的新记录取代，作废时撤回并清空正文；复盘日、复盘轮次、结论和复核人在 workshopReviewMigration 中以重建表方式新增；reviewed 只在复盘真正收尾时写入，确认新版本时清空；已邀请成员的会议只校验员工身份和版本，执行工具在每次调用时按员工档案或所属环节重新解析；方案各版和复核是 design_turns 中的执行回执，复核绑定版本摘要。GET 返回 workshop、rounds[].record、rounds[].board 和 plans（各版、复核、状态、Markdown）。
 
 design_work 的 project 可空，独立话题有独立的唯一索引。discussion_rounds 保存每轮问题和版本，design_turns 用执行尝试绑定回复。discussion_handoffs 保存转单载荷和目标单号。新工作台按用户确认创建业务记录，不修改历史轮次。进程退出、模型回复、业务接纳分别判断。旧有比较流程的研发授权和交接记录继续保留。
+
+## 产品运营快照
+
+`POST /v1/projects/:projectId/product-operations/snapshots` 使用已有 Owner 控制令牌，请求上限 4 KiB。请求是 TradingAgents 只读采集脚本输出的 v1 JSON（`source: "tradingagents.sqlite.v1"`、UTC 毫秒 `capturedAt`、`windowStart`、`newAccounts`、`olderReauthenticated`、`scheduledRules: { active, failed }` 和 `unansweredFeedback`；四个指标可为 `null`）。正常返回 `recorded` 或 `duplicate` 及同一 report ID；缺项目为 404，项目未交接/未启用、快照时间冲突或过时为 409。拒绝额外字段，不允许传摘要、用户数据或控制动作。
+
+`GET /v1/inbox` 的 `productOperations` 提供当前运营产品最新快照、摘要和报告 ID；秘书继续沿用部门报告和既有定期简报。同一快照重放不给秘书发第二条；`null` 显示未知。

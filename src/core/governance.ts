@@ -6,6 +6,8 @@ import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
+import { productOperationsFact, productOperationsSnapshot, summarizeProductOperations } from '../business/product-operations/snapshot.js';
+import type { DepartmentReport } from './domain.js';
 import type { Storage } from './storage.js';
 import { departmentReports, produceSecretaryBriefs, projectDepartment, projectDirectives, recordDepartmentReport,
   ownerTitle, recordDirective, secretaryFeed, setOwnerTitle, topicRounds, validateDirective } from './secretary.js';
@@ -212,6 +214,45 @@ export class Governance {
       if (result.status === 'recorded') this.recordEvent(scope, 'department.report_recorded', report.reportId,
         { department: report.department, kind: report.kind, causationId: report.causationId }, now);
       return result;
+    });
+  }
+
+  recordProductOperations(ownerId: string, projectId: string, input: unknown) {
+    const snapshot = productOperationsSnapshot.parse(input);
+    return this.departmentTransaction(() => {
+      const scope = { ownerId, projectId };
+      const now = this.clock.now();
+      const project = this.project(scope);
+      const assignment = projectDepartment(this.storage.db, scope);
+      const deny = (reason: string) => ({ status: 'denied' as const, reason });
+      if (!project) return deny('project_not_found');
+      if (assignment?.department !== 'business') return deny('product_not_assigned_to_operations');
+      if (project.state !== 'active' || assignment.stoppedAt !== null || (assignment.pauseUntil ?? 0) > now)
+        return deny('product_not_active');
+      if (snapshot.capturedAt > now) return deny('invalid_report_time');
+      const digest = createHash('sha256').update(JSON.stringify([projectId, snapshot])).digest('hex');
+      const reportId = 'product-ops-' + digest;
+      const latest = this.storage.db.prepare(`SELECT report_id,body FROM department_reports
+        WHERE owner_id=? AND project_id=? AND department='business' AND fact_key=? AND superseded_at IS NULL`)
+        .get(ownerId, projectId, productOperationsFact);
+      if (latest && Number((JSON.parse(String(latest.body)) as DepartmentReport).createdAt) === snapshot.capturedAt &&
+        latest.report_id !== reportId) return deny('snapshot_time_conflict');
+      return this.reportFromDepartment(ownerId, {
+        reportId, projectId, department: 'business', factKey: productOperationsFact,
+        causationId: reportId, createdAt: snapshot.capturedAt, kind: 'result', urgency: 'digest',
+        summary: summarizeProductOperations(snapshot), evidenceRefs: [], productOperations: snapshot,
+      });
+    });
+  }
+
+  latestProductOperations(ownerId: string) {
+    const rows = this.storage.db.prepare(`SELECT r.body FROM department_reports r
+      JOIN project_department d ON d.owner_id=r.owner_id AND d.project_id=r.project_id
+      WHERE r.owner_id=? AND r.department='business' AND r.fact_key=? AND r.superseded_at IS NULL
+      AND d.department='business' AND d.stopped_at IS NULL`).all(ownerId, productOperationsFact);
+    return rows.map(row => {
+      const report = JSON.parse(String(row.body)) as DepartmentReport;
+      return { projectId: report.projectId, reportId: report.reportId, summary: report.summary, snapshot: report.productOperations };
     });
   }
 
@@ -1821,6 +1862,7 @@ export class Governance {
       pendingOwnerMessages: ownerMessages(this.storage.db, ownerId, 0, 100, true, now),
       risks: ownerRiskSnapshot(this.storage.db, ownerId, now),
       latestBriefs: latestProjectBriefs(this.storage.db, ownerId),
+      productOperations: this.latestProductOperations(ownerId),
     };
   }
 

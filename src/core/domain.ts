@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { productOperationsSnapshot } from '../business/product-operations/snapshot.js';
 
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 const title = z.string().min(1).max(160).regex(/\S/).trim();
@@ -68,6 +69,7 @@ export const departmentReportSchema = z.strictObject({
   kind: z.enum(['result', 'decision', 'blocked', 'stalled', 'risk', 'accepted', 'review']),
   urgency: z.enum(['now', 'digest']), summary: reportSummary,
   evidenceRefs: z.array(id).max(128).transform(refs => refs.slice(0, 16)), decision: reportDecision.optional(),
+  productOperations: productOperationsSnapshot.optional(),
 }).refine(report => report.kind === 'decision' ? !!report.decision : !report.decision || report.kind === 'stalled', 'invalid_report_decision');
 export type DepartmentReport = z.infer<typeof departmentReportSchema>;
 
