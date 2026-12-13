@@ -819,6 +819,11 @@ test('draft rewrite is explicitly confirmed and earlier native attempts are fold
     ],
   }}));
   await page.route('**/v1/operations/drafts/fresh/article', route => route.fulfill({ status: 404, json: { error: 'draft_text_not_found' } }));
+  await page.route('**/v1/tickets/WW-00042/trash', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: {status:'ready',title:'原材料案例',files:3,confirmation:'preview-token'} });
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: { status:'archived',key:'WW-00042',recoverable:true } });
+  });
   await page.route('**/v1/operations/rewrite-draft', route => {
     writes.push(route.request().postDataJSON());
     queued = true;
@@ -835,6 +840,11 @@ test('draft rewrite is explicitly confirmed and earlier native attempts are fold
   await sessions.getByText('历史尝试（1）').click();
   assert.equal(await sessions.getByText('会话 ID old-session').isVisible(), true);
   const confirm = page.getByRole('dialog', {name: '确认动作'});
+  await page.getByRole('button', {name: '删除稿单和本地产物', exact: true}).click();
+  await confirm.getByText(/3 个本地文件.*不删除任何平台/).waitFor();
+  assert.deepEqual(writes, []);
+  await confirm.getByRole('button', {name: '返回'}).click();
+  assert.deepEqual(writes, []);
   await button.click();
   await confirm.getByText(/不参考现稿或旧审稿报告/).waitFor();
   assert.deepEqual(writes, []);

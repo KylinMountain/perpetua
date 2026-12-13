@@ -1816,6 +1816,8 @@ function topicStatus(report) {
     attemptActions.append(button('从原材料重写', () =>
       approve('从原材料重写《' + title + '》？不参考现稿或旧审稿报告。旧稿保留，新稿不会自动上传或发表。',
         () => post('/v1/operations/rewrite-draft', { draftId, ...(Number.isInteger(job.revision) ? { expectedRevision: job.revision } : {}) })), 'secondary small'));
+    if (job.ticketKey)
+      attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey), 'secondary small'));
   }
   renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
@@ -2206,6 +2208,22 @@ function renderChannelDrafts(draftId, lifecycle, ready) {
       }
     }
   }
+}
+
+async function trashArticleTicket(ticketKey) {
+  const path = '/v1/tickets/' + encodeURIComponent(ticketKey) + '/trash';
+  const preview = await request(path);
+  if (preview.status !== 'ready' || typeof preview.confirmation !== 'string') throw new Error('未能核对这张稿单可删除的产物。');
+  const files = Number.isInteger(preview.files) ? ' · ' + preview.files + ' 个本地文件' : '';
+  approve('删除工单 ' + ticketKey + '「' + preview.title + '」' + files +
+    '？工单会移出工作台，本地产物移入恢复区。不删除任何平台上的草稿或文章。',
+    async () => {
+      const result = await post(path, { confirmation: preview.confirmation });
+      if (result.status !== 'archived') throw new Error('未确认稿单已移入恢复区。');
+      boardState.at = 0;
+      location.hash = '#/ops';
+      return result;
+    });
 }
 
 function renderArticleSessions(sessions) {
