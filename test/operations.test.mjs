@@ -5001,6 +5001,8 @@ test('source rewrite refuses an unknown upload and will not accept identical old
   const result=run.operations.draftLifecycle(draftId);
   assert.equal(result.job.state,'blocked');
   assert.equal(result.job.reason,'revision_unchanged');
-  assert.equal(await readFile(join(result.rewrite.priorDirectory,'final.md'),'utf8'),'# 同一篇\n\n旧正文');
+  assert.deepEqual(result.rewrite, {priorRetained:true});
+  const {prior_directory}=run.storage.db.prepare('SELECT prior_directory FROM operations_draft_rewrites WHERE draft_id=?').get(draftId);
+  assert.equal(await readFile(join(prior_directory,'final.md'),'utf8'),'# 同一篇\n\n旧正文');
   assert.notEqual(run.operations.overview().publications[0].state,'waiting');
 });
