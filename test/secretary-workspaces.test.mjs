@@ -953,3 +953,18 @@ test('unbound legacy and rebound candidates are held visibly, never failed or re
   assert.equal(secretary.messageReceipt(other).replyState,'answered');
   assert.equal(calls.length,2);
 });
+
+test('a resumed secretary includes only an eligible recent tail for the same verified thread', async t => {
+  const {secretary,calls}=await setup(t);
+  const send=async (id,thread,message)=>{
+    const source={channel:'feishu',account:'fixture-account',binding:'fixture-binding',thread,eventId:id};
+    secretary.say(message,scopedMessageId(source),[],source);
+    assert.equal(await secretary.answerNext(),true);
+  };
+  await send('elsewhere','other','UNRELATED-SCOPED-TAIL');
+  await send('previous','target','RELEVANT-SCOPED-TAIL');
+  await send('followup','target','那让研发部调查一下？');
+  assert.equal(calls[2].sessionId,calls[1].nativeSessionId);
+  assert.match(calls[2].prompt,/RELEVANT-SCOPED-TAIL/);
+  assert.doesNotMatch(calls[2].prompt,/UNRELATED-SCOPED-TAIL/);
+});
