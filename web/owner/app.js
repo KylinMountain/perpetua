@@ -1,15 +1,16 @@
 const byId = id => document.getElementById(id);
-const names = { discussions:'战略委员会', secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
+const names = { discussions:'战略委员会', secretary: '秘书', employees: '员工', dev: '研发部', ops: '内容创作', business: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
 };
-const departments = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
+const departments = { secretary: '秘书', engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
 // The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
 const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
 let ticketHistoryState;
-const memberRoles = { secretary: ['秘书', 'secretary'], product: ['产品负责人', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
+const memberRoles = { secretary: ['秘书', 'secretary'], product: ['产品负责人', 'secretary'], business_lead: ['商业负责人', 'secretary'],
+  product_operator: ['产品运营', 'business'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
   editor: ['内容编辑', 'operations'], reviewer: ['内容审稿人', 'operations'], channel_operator: ['渠道运营', 'operations'], researcher: ['研究／探索员', 'lab'] };
 const memberStatuses = { active: '在岗', suspended: '已停用', retired: '已离职' };
 const directives = { choose: '选择方案', continue: '继续推进', pause: '暂停', stop: '不再推进', handover: '转交部门' };
@@ -117,7 +118,7 @@ const endpoints = [
   ['workspaces','项目目录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['voice', '语音', '/v1/voice'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['voice', '语音', '/v1/voice'], ['operations', '内容创作部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -566,7 +567,7 @@ function render() {
   renderRuntimeHealth();
   byId('page-subtitle').textContent = {
     discussions:'', employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
+    ops: '本月收益与目标暂无数据', business: '让上线的产品一直有人管', lab: '想法先在这里试，靠谱了再交给研发部或内容创作部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
@@ -596,6 +597,7 @@ function render() {
   count('dev', activeDevelopment.length);
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
+  renderLedger();
   if (page === 'secretary') renderSecretary(active);
   // Replies are read wherever he is in the app, and their arrival is watched for while reading is on.
   else if (readAloud.on) pollSecretary();
@@ -606,6 +608,7 @@ function render() {
     renderDevelopment(engineering, activeDevelopment);
   }
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
+  if (page === 'business') renderBusiness();
   if (page === 'lab') renderLab(ideas ?? []);
   count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
   if (page === 'article') renderArticle(selectRoute().draftId);
@@ -640,7 +643,7 @@ const issueNotes = { offered: '等你批准', awaiting_resource: '等额度', aw
   draining: '正在停', unknown_start: '启动不明，需确认已停' };
 const jobStates = Object.fromEntries([...Object.entries(issueStatusOf).map(([state, status]) =>
   [state, status + (issueNotes[state] ? ' · ' + issueNotes[state] : '')]), ['closed', '已搁置']]);
-// 运营部 drafts and 实验室 ideas carry the same statuses from the daemon: the English label, then the department's step.
+// 内容创作部 drafts and 实验室 ideas carry the same statuses from the daemon: the English label, then the department's step.
 const statusTiers = { in_review: 'needs', blocked: 'needs', todo: 'working', in_progress: 'working', backlog: 'parked', done: 'done', cancelled: 'done' };
 function statusTier(item) { return statusTiers[item?.status] ?? 'working'; }
 function statusChip(item) {
@@ -660,6 +663,62 @@ function availablePeople(role) { return (snapshot.team?.employees ?? []).filter(
 // "研发工程师 · 研发工程师" says nothing twice: the role is shown only when the name is not already the role.
 function roleBesideName(person) { const roles = rolesText(person); return roles === person.name ? '' : roles; }
 function rolesText(person) { return (person.roles?.length ? person.roles : person.role ? [person.role] : []).map(role => memberRoles[role]?.[0] || role).join('、') || '待明确岗位'; }
+// 运营部: launched products that must keep being run, whoever's attention has moved on.
+function renderBusiness() {
+  renderDepartmentTeam('business-team', 'business');
+  const mine = projects().filter(project => project.departmentStatus?.department === 'business');
+  const ledger = snapshot.inbox?.ledger;
+  fill('business-products', mine.map(project => {
+    const row = node('div', undefined, 'member-row');
+    const link = node('a', project.title); link.href = '#/project/' + encodeURIComponent(project.id);
+    const used = ledger?.rows.find(r => r.project === project.id);
+    row.append(link, node('span', [project.state === 'active' ? '运营中' : '未启用',
+      used ? '近 7 天 ' + (used.commits ?? 0) + ' 次提交 · ' + used.calls + ' 次调用' : '近 7 天没有动静', '收入与用户 · 尚未接入'].join(' · '), 'muted'));
+    return row;
+  }), '还没有交给运营部的产品。');
+  const others = projects().filter(project => project.state !== 'draft' && project.departmentStatus?.department !== 'business');
+  const target = byId('business-handover');
+  if (!others.length) { target.replaceChildren(node('p', '先在研发部登记已上线的产品，再交给运营部。', 'muted')); return; }
+  const select = node('select'); select.setAttribute('aria-label', '要交给运营部的项目');
+  for (const project of others) select.append(new Option(project.title, project.id));
+  target.replaceChildren(select, button('交给运营部', () => {
+    const project = projects().find(item => item.id === select.value);
+    if (!project) return;
+    approve('把「' + project.title + '」交给运营部？之后由运营部盯可用性、用户和收入，原部门不再接新任务。', () =>
+      mutation('/v1/projects/' + encodeURIComponent(project.id) + '/directives', { version: 1, commandId: crypto.randomUUID(),
+        expectedVersion: project.version, directive: { kind: 'handover', payload: { department: 'business' } } }, '已交给运营部。'));
+  }));
+}
+
+// The business lead's weekly look at effort against return, on the secretary page.
+function renderLedger() {
+  const box = byId('business-ledger');
+  const ledger = snapshot.inbox?.ledger;
+  const lead = (snapshot.inbox?.designRoster?.people ?? []).find(p => p.roles?.includes('business_lead'));
+  box.hidden = !ledger;
+  if (!ledger) return;
+  const head = node('h2', '投入与回报 · 近 ' + ledger.days + ' 天');
+  const rows = node('div', undefined, 'ledger-rows');
+  for (const row of ledger.rows.slice(0, 6)) {
+    const line = node('div', undefined, 'ledger-row');
+    if (row.flag) line.dataset.flag = 'true';
+    const link = node('a', row.title); link.href = '#/project/' + encodeURIComponent(row.project);
+    line.append(link, node('small', [row.commits == null ? '提交数读不到' : row.commits + ' 次提交', row.tickets + ' 张工单', row.calls + ' 次调用', '回报 · 没有记录'].join(' · ')));
+    if (row.flag) line.append(node('small', row.flag, 'ledger-flag'));
+    rows.append(line);
+  }
+  if (!ledger.rows.length) rows.append(node('p', '这一周没有项目投入。', 'muted'));
+  const parts = [head, node('p', (lead?.name ?? '商业负责人') + '：本周 ' + ledger.totals.projects + ' 个项目、' + ledger.totals.commits + ' 次提交，没有一笔收入或用户记录。', 'muted'), rows];
+  for (const fresh of ledger.newProjects.slice(0, 3)) {
+    const ask = node('div', undefined, 'ledger-ask');
+    ask.append(node('strong', '新项目 · ' + fresh.title), node('p', '谁会用？他们现在怎么解决？会不会付钱？不写代码能不能先验证？'),
+      button('找' + (lead?.name ?? '商业负责人') + '聊聊', () => openDesign(fresh.project, undefined, 'idea',
+        { people: [], topic: '「' + fresh.title + '」谁会付钱？第一个客户从哪来？', source: undefined }), 'secondary small'));
+    parts.push(ask);
+  }
+  box.replaceChildren(...parts);
+}
+
 function renderDepartmentTeam(target, department) {
   fill(target, (snapshot.team?.employees ?? []).filter(person => person.department === department).map(person => {
     const row = node('div', undefined, 'member-row');
@@ -2444,7 +2503,7 @@ function discussionList(rooms) {
 const ticketKinds={
   lab:{name:'调研',goal:'想验证什么？',criteria:'说明证据来源、主要发现、反例和仍不能确定的部分。',hint:'实验室会登记想法并启动调研，不自动开发原型。'},
   engineering:{name:'研发实施',goal:'要实现什么？',criteria:'提交实现、验收结果、未覆盖的风险及回退方法。',hint:'确认后创建研发工单，进入工程执行队列。'},
-  operations:{name:'写稿',goal:'文章的角度和素材',criteria:'交付可供审阅的初稿，列明待核实的事实和来源。',hint:'运营部按原创稿件开单，不自动发布。'},
+  operations:{name:'写稿',goal:'文章的角度和素材',criteria:'交付可供审阅的初稿，列明待核实的事实和来源。',hint:'内容创作部按原创稿件开单，不自动发布。'},
 };
 let conversion;
 function ticketDestinations(row) {
@@ -2509,7 +2568,7 @@ function ticketFromDiscussion(row) {
       const tile=button('',()=>{kinds.value=kind;kinds.onchange();},'transfer-tile');
       tile.dataset.kind=kind;
       tile.append(topicIcon(({lab:'idea',engineering:'product',operations:'content'})[kind]),
-        node('strong',option.textContent),node('small',({lab:'实验室',engineering:'研发部',operations:'运营部'})[kind]));
+        node('strong',option.textContent),node('small',({lab:'实验室',engineering:'研发部',operations:'内容创作部'})[kind]));
       return tile;
     }));
     kinds.onchange();
@@ -2774,6 +2833,13 @@ function workshopMinutes(round,row) {
     col.append(node('strong',title),list);columns.append(col);
   }
   group.append(outcome,columns,node('p','下一步建议 · '+m.next,'thought-next'));
+  if(m.business){
+    const money=node('div',undefined,'ws-business');
+    money.dataset.verdict=m.business.verdict;
+    money.append(node('strong','商业判断 · '+m.business.verdict),node('p','变现路径 · '+m.business.path),
+      node('p','第一个客户 · '+m.business.customer),node('p','最小验证成本 · '+m.business.cost));
+    group.append(money);
+  }
   if(m.lessons?.length){
     const lessons=node('div',undefined,'ws-lessons');
     lessons.append(node('strong','建议记入的经验 · 在方案卡片里确认或作废'));
@@ -3808,7 +3874,7 @@ const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 // A project keeps working in its own session, whatever tool that session belongs to. The engineering
 // setting only names the tool for a new session, when there is nothing recent to continue.
 // A person runs on their own tool, or follows their department step until one is set.
-const memberSteps = { secretary:'secretary', product:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+const memberSteps = { secretary:'secretary', product:'secretary', business_lead:'secretary', product_operator:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
   reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab' };
 function personAgent(person, explain) {
   if (person.runtime) return agents[person.runtime];
@@ -4169,7 +4235,7 @@ const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(ti
 function renderTicket(key) {
   scopeComposer('ticket-talk', 'ticket-say', key ?? '');
   const { detail, missing } = loadTicket(key);
-  // 运营部 and 实验室 tickets are their draft's and idea's own pages.
+  // 内容创作部 and 实验室 tickets are their draft's and idea's own pages.
   if (detail?.recordKind === 'draft') { location.replace('#/article/' + encodeURIComponent(detail.recordId)); return; }
   if (detail?.recordKind === 'exploration' && detail.ideaId) { location.replace('#/lab/' + encodeURIComponent(detail.ideaId)); return; }
   const meta = byId('ticket-meta');
@@ -4347,7 +4413,7 @@ function renderBoard() {
   select.replaceChildren(new Option('全部项目', ''), ...projectIds.map(id => new Option(projectName(id), id)));
   select.value = boardState.project;
   select.onchange = () => { boardState.project = select.value; render(); };
-  byId('board-departments').replaceChildren(...[['', '全部'], ['engineering', '研发部'], ['operations', '运营部'], ['lab', '实验室']].map(([id, label]) => {
+  byId('board-departments').replaceChildren(...[['', '全部'], ['engineering', '研发部'], ['operations', '内容创作部'], ['lab', '实验室']].map(([id, label]) => {
     const chip = button(label, () => { boardState.department = id; render(); }, 'secondary small chip' + (boardState.department === id ? ' active' : ''));
     chip.setAttribute('aria-pressed', String(boardState.department === id));
     return chip;
@@ -5509,7 +5575,7 @@ function skillRow(name, role) {
   return row;
 }
 
-const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
+const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
 
 function renderCallLimits(roster) {
   if (!roster?.callLimits) return fill('call-limits', [], '调用上限尚未接入。');

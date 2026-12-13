@@ -860,7 +860,7 @@ export function controlServer(governance: Governance, config: {
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/inbox':
             return json(response, 200, { ...governance.inbox(config.ownerId),
-              ...(designs ? { designs:designs.list(),designRoster:designs.roster() } : {}), ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
+              ...(designs ? { designs:designs.list(),designRoster:designs.roster(),ledger:await designs.ledger() } : {}), ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
           case '/v1/schema/owner-message':

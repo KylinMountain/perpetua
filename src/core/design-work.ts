@@ -8,6 +8,7 @@ import { CommandConflict, type Governance } from './governance.js';
 import { DesignDeliberation, designTerms, designEscalation } from './design-deliberation.js';
 import { beginExecution, recordExecution, revokeExecution } from './execution-protocol.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota } from './resource-budget.js';
+import { businessLedger } from './business-ledger.js';
 import { processExited } from './agent-session-runner.js';
 import type { Agent, AgentKind } from './agents.js';
 import type { DesignAdapter, DesignReply } from './design-adapter.js';
@@ -32,6 +33,7 @@ const perspectives = {
   operations: ['运营成本','比较人力投入、长期维护成本和可衡量的业务结果。'],
   risk: ['风险与验证','找出失败路径、权限边界和可重复验证的验收条件。'],
   evidence: ['事实与证据','区分事实与推断，检查证据质量、反例和未证实假设。'],
+  business: ['商业机会','谁会为这件事付钱、第一个客户从哪来、最小验证成本，以及投入这么多时间是否值得；需要时主动搜索市场和同类产品。'],
 } as const;
 const focus = z.enum(Object.keys(perspectives) as [keyof typeof perspectives,...(keyof typeof perspectives)[]]);
 const participant = z.strictObject({id,version:z.number().int().positive(),focus,kind:z.enum(['claude','codex','dsh'])});
@@ -145,6 +147,7 @@ export class DesignWork {
       WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.stopped_at IS NULL`)
       .get(this.owner,project) as {version:number;employee_id:string;generation:number;charter_revision:number;department:string}|undefined;
   }
+  ledger() { return businessLedger(this.db,this.owner,this.now()); }
   roster() {
     const rows=this.db.prepare(`SELECT id,name,preferred_runtime AS runtime,role,version FROM employees
       WHERE owner_id=? AND status='active' AND name IS NOT NULL ORDER BY created_at,id`).all(this.owner);

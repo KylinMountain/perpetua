@@ -26,7 +26,9 @@ export const reply=z.strictObject({to:z.array(z.number().int().min(0).max(4)).ma
 const minutesShape={takeaway:point,directions:points.min(1),unknowns:points,questions:points,next:point};
 // lessons only appear in a review round: what each seat should remember from how the decision turned out.
 const lesson=z.strictObject({seat:z.number().int().min(0).max(4),text:z.string().trim().min(1).max(400)});
-export const summary=z.strictObject({...minutesShape,board,lessons:z.array(lesson).max(5).optional()});
+// business: every meeting ends with a money question answered, even when the answer is「无商业路径」.
+export const businessCall=z.strictObject({path:point,customer:point,cost:point,verdict:z.enum(['有路径','待验证','无商业路径'])});
+export const summary=z.strictObject({...minutesShape,board,lessons:z.array(lesson).max(5).optional(),business:businessCall.optional()});
 export type Board=z.infer<typeof board>;
 export type Facilitation=z.infer<typeof facilitation>;
 
@@ -110,7 +112,8 @@ export function workshopPrompt(input:{topic:Subject;stage:'facilitate'|'summary'
     instruction=(review ? '这是一次决策复盘。对照 review 中当时确认的方案和 facts 里的现状，写清哪些判断对了、哪些假设被证伪、要不要调整。'+
       'lessons 写给具体座位：这位成员以后应该记住的一条经验，只写有证据支持的。' : '整理本轮纪要。')+
       '写出目前想清楚的部分、可继续探索的方向、仍未验证的点、值得问用户的问题和最小的下一步，并给出最终白板。保留分歧，'+
-      '主持人建议不等于用户决定，绝不把建议写成已拍板。返回 {"takeaway":"一句话结论","directions":["方向"],"unknowns":["未知"],"questions":["问题"],"next":"建议",'+boardShape+
+      '主持人建议不等于用户决定，绝不把建议写成已拍板。business 必填：写清变现路径、第一个客户从哪来、最小验证成本；说不清就判为「无商业路径」，没证据就是「待验证」。'+
+      '返回 {"takeaway":"一句话结论","directions":["方向"],"unknowns":["未知"],"questions":["问题"],"next":"建议","business":{"path":"变现路径","customer":"第一个客户从哪来","cost":"最小验证成本","verdict":"有路径|待验证|无商业路径"},'+boardShape+
       (review?',"lessons":[{"seat":座位号,"text":"经验"}]':'')+'}';
   } else {
     context.you=Number(stage.slice(5));

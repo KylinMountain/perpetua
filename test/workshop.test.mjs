@@ -7,7 +7,10 @@ import {Storage} from '../dist/core/storage.js';
 import {Governance} from '../dist/core/governance.js';
 import {EngineeringDelivery} from '../dist/business/engineering/engineering-delivery.js';
 import {DesignWork} from '../dist/core/design-work.js';
-import {historicalDatabase,currentSchemaVersion} from './helpers/historical-storage.mjs';
+import {historicalDatabase,historicalMigrations} from './helpers/historical-storage.mjs';
+import {workshopReviewMigration} from '../dist/core/design-work-schema.js';
+// The schema version just before the decision-review step, whatever migrations come after it.
+const beforeReview=async()=>(await historicalMigrations()).indexOf(workshopReviewMigration);
 
 // Workshop v2 with a temporary database and scripted receipts. No real model, project or ticket.
 const owner='owner';
@@ -259,7 +262,7 @@ test('each person follows their own department step for a tool until their profi
   const steps={engineering:'codex','operations.writer':'dsh','operations.reviewer':'claude','operations.topics':'dsh',lab:'claude',secretary:'dsh'};
   const f=await fixture(t,()=>assert.fail('no call'),(preferred,role)=>({kind:preferred ?? steps[employeeAgentStep[role] ?? 'engineering'],bin:'fixture'}));
   const kinds=Object.fromEntries(f.service.roster().people.map(p=>[p.name,p.kind]));
-  assert.deepEqual(kinds,{秘书:'dsh',程远:'dsh',陈墨:'codex',小乔:'codex',林晓:'dsh',许言:'claude',方宁:'dsh',阿禾:'claude'});
+  assert.deepEqual(kinds,{秘书:'dsh',程远:'dsh',周衡:'dsh',陈墨:'codex',小乔:'codex',林晓:'dsh',许言:'claude',方宁:'dsh',阿禾:'claude',江屿:'dsh'});
 });
 
 test('a seat with nothing new passes, and a late speaker reads a slimmed record while the host reads everything',async t=>{
@@ -342,7 +345,7 @@ test('a database that already ran the first workshop migration upgrades in place
   const dir=await mkdtemp(join(tmpdir(),'workshop-upgrade-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const path=join(dir,'old.sqlite');
-  (await historicalDatabase(path,(await currentSchemaVersion())-1)).close();
+  (await historicalDatabase(path,await beforeReview())).close();
   const storage=await Storage.open(path);
   t.after(()=>storage.close());
   assert.deepEqual(storage.db.prepare('SELECT review_at,reviewed,outcome,reviewers FROM discussion_plans').all(),[]);
@@ -531,11 +534,49 @@ test('a database from the unreleased build that already had review columns still
   const dir=await mkdtemp(join(tmpdir(),'workshop-early-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const path=join(dir,'early.sqlite');
-  const db=await historicalDatabase(path,(await currentSchemaVersion())-1);
+  const db=await historicalDatabase(path,await beforeReview());
   db.exec('ALTER TABLE discussion_plans ADD COLUMN review_at INTEGER; ALTER TABLE discussion_plans ADD COLUMN reviewed TEXT; ALTER TABLE discussion_plans ADD COLUMN outcome TEXT;');
   db.close();
   const storage=await Storage.open(path);
   t.after(()=>storage.close());
   assert.deepEqual(storage.db.prepare('SELECT review_at,reviewed,outcome,reviewers FROM discussion_plans').all(),[]);
   assert.deepEqual(storage.db.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('a launched product can be handed to 运营部, and the ledger shows effort against an empty return',async t=>{
+  const {execFileSync}=await import('node:child_process');
+  const f=await fixture(t,answer([]));
+  const repo=await mkdtemp(join(tmpdir(),'ledger-repo-'));
+  t.after(()=>rm(repo,{recursive:true,force:true}));
+  const git=(...args)=>execFileSync('git',['-C',repo,...args],{env:{...process.env,GIT_AUTHOR_NAME:'t',GIT_AUTHOR_EMAIL:'t@t',GIT_COMMITTER_NAME:'t',GIT_COMMITTER_EMAIL:'t@t'}});
+  git('init','-q');
+  for(let i=0;i<21;i++) git('commit','-q','--allow-empty','-m','c'+i);
+  for(const [id,workspace] of [['alpha',repo],['trading','/tmp/no-such-workspace']])
+    for(const cmd of [{type:'CreateProject',payload:{title:id,workspace}},{type:'ActivateCharter',expectedVersion:1,payload:{purpose:'test',reportIntervalMs:60000}}])
+      assert.equal(f.governance.command(owner,{...cmd,projectId:id,commandId:id+cmd.type,version:1}).verdict,'allow');
+  const version=f.db.prepare("SELECT version FROM projects WHERE id='trading'").get().version;
+  assert.equal(f.governance.command(owner,{version:1,type:'RecordProjectDirective',projectId:'trading',commandId:'to-business',expectedVersion:version,
+    payload:{kind:'handover',payload:{department:'business'}}}).verdict,'allow');
+  assert.equal(f.db.prepare("SELECT department FROM project_department WHERE project_id='trading'").get().department,'business');
+  const ledger=await f.service.ledger();
+  const alpha=ledger.rows.find(r=>r.project==='alpha');
+  assert.equal(alpha.commits,21);
+  assert.equal(alpha.flag,'本周投入很多，没有任何回报记录');
+  assert.equal(alpha.earnings,null,'nothing records earnings yet, so none is invented');
+  assert.deepEqual(ledger.newProjects.map(p=>p.project).sort(),['alpha','trading']);
+  assert.equal(ledger.totals.earnings,null);
+});
+
+test('every meeting seats the business lead and its minutes must answer the money question',async t=>{
+  const f=await fixture(t,(call,g)=>call.stage==='summary'
+    ? {...said.summary,business:{path:'按次部署收费',customer:'TradingAgents 的老用户',cost:'一篇文章加一次问卷',verdict:'待验证'}}
+    : answer([])(call,g));
+  const people=f.service.roster().people;
+  assert.ok(people.some(p=>p.name==='周衡' && p.roles.includes('business_lead')));
+  const {subjects}=f.service.roster();
+  for(const [key,subject] of Object.entries(subjects)) assert.equal(subject.cast[1],'business_lead',key+' seats the business lead second');
+  const room=f.open({panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  assert.ok(f.calls.find(c=>c.stage==='summary').prompt.includes('business 必填'));
+  assert.equal(f.get(room).rounds[0].minutes.business.verdict,'待验证');
 });

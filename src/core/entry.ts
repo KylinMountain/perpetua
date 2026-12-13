@@ -389,7 +389,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     if (stopping) server.close();
     // Engineering tickets close when their PRs merge: the local gh is asked every few minutes.
     const pullRequests = new TicketPullRequestWatcher(storage.db, ownerId, delivery);
-    // 运营部 drafts and 实验室 explorations get their ticket keys shortly after they start.
+    // 内容创作部 drafts and 实验室 explorations get their ticket keys shortly after they start.
     const ticketIndex = new TicketIndex(storage.db, ownerId);
     let indexedAt = -Infinity;
     const observers: RuntimeObserver[] = [

@@ -1974,6 +1974,22 @@ const migrations = [
   discussionMigration,
   workshopMigration,
   workshopReviewMigration,
+  // 运营部 (business) runs launched products; projects can now be handed over to it.
+  `
+  CREATE TABLE project_department_next (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    department TEXT CHECK(department IN ('engineering','operations','lab','business')),
+    stopped_at INTEGER,
+    pause_until INTEGER,
+    PRIMARY KEY(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+  INSERT INTO project_department_next SELECT owner_id,project_id,department,stopped_at,pause_until FROM project_department;
+  DROP TABLE project_department;
+  ALTER TABLE project_department_next RENAME TO project_department;
+  CREATE INDEX project_department_pauses ON project_department(pause_until) WHERE pause_until IS NOT NULL;
+  `,
 ];
 
 export class Storage {

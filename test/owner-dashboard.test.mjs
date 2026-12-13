@@ -64,8 +64,8 @@ test('the Owner dashboard counts a still-running DSH writer but leaves the revie
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.locator('#team-now [data-employee="fixture-writer"].working').getByText('写稿').waitFor();
   await page.locator('#team-now [data-employee="fixture-reviewer"]').getByText('空闲').waitFor();
-  await page.locator('#running').getByText('运营部 · 测试执笔').waitFor();
-  assert.equal(await page.locator('#running').getByText('运营部 · 测试审稿').count(), 0);
+  await page.locator('#running').getByText('内容创作部 · 测试执笔').waitFor();
+  assert.equal(await page.locator('#running').getByText('内容创作部 · 测试审稿').count(), 0);
   // A job waiting for quota is Todo on the board; 公司此刻 and 进行中 must agree and show its engineer idle.
   await page.locator('#team-now [data-employee="fixture-engineer"]').getByText('空闲').waitFor();
   assert.equal(await page.locator('#running').getByText('研发部 · 测试研发').count(), 0);
@@ -110,7 +110,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     await page.setViewportSize({ width, height: 940 });
     for (const [route, title, empty] of [
       ['secretary', '秘书', '暂无简报或待决定事项。'], ['dev', '研发部', '暂无项目。'],
-      ['ops', '运营部', '暂无已发布内容的数据。'], ['lab', '实验室', '暂无想法。'],
+      ['ops', '内容创作部', '暂无已发布内容的数据。'], ['lab', '实验室', '暂无想法。'],
       ['settings', '设置', hasDiscovery ? '尚未设置项目目录。' : '项目来源接口尚未接入。'],
     ]) {
       await page.locator('.sidebar a[href="#/' + route + '"]').click();
@@ -381,7 +381,7 @@ test('Owner manages the default team in Settings, sees a named employee work and
   await page.locator('.sidebar a[href="#/settings"]').click();
   await page.locator('.settings-tabs a[href="#/settings/team"]').click();
   const engineer = delivery.team.resolveRecipient({role:'engineer'}).employeeId;
-  assert.equal(delivery.team.overview().teams.length,3);
+  assert.equal(delivery.team.overview().teams.length,4);
   await page.locator('#settings-team-list .member-row').filter({has:page.locator('a[href="#/employees/' + engineer + '"]')}).getByRole('button',{name:'编辑档案'}).click();
   await page.getByLabel('姓名').fill('小林');
   await page.locator('#employee-profile-instructions summary').click();

@@ -201,7 +201,7 @@ ${statusRule}
 ${context ? '\n' + contextNotes(scope, context) : ''}`;
 }
 
-/** Multica's issue statuses: the mapping lives in issue-status.ts, shared with 运营部 and 实验室. */
+/** Multica's issue statuses: the mapping lives in issue-status.ts, shared with 内容创作部 and 实验室. */
 export { engineeringIssueStatus as issueStatus, issueStatusLabels, type IssueStatus } from '../../core/issue-status.js';
 
 // The agent decides, as in Multica, whether it delivered (in_review) or cannot go on without something (blocked).

@@ -244,3 +244,16 @@
 .ws-lesson p { margin:0; flex:1 1 60% } .ws-lesson[data-state="void"] p { text-decoration:line-through; color:var(--faint) }
 .ws-second { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted) }
 .ws-plan-form .ws-second { grid-column:1/-1 }
+.ws-business { padding:12px 16px; border-radius:12px; background:var(--green-bg); border-left:3px solid var(--green) }
+.ws-business[data-verdict="无商业路径"] { background:var(--red-bg); border-color:var(--red) }
+.ws-business[data-verdict="待验证"] { background:var(--attn-bg); border-color:var(--attn) }
+.ws-business p { margin:4px 0 0 }
+.business-ledger { display:grid; gap:8px }
+.business-ledger h2 { margin:0 }
+.ledger-rows { display:grid; gap:6px }
+.ledger-row { display:grid; gap:2px; padding:8px 10px; border-radius:10px; background:var(--surface-2) }
+.ledger-row[data-flag="true"] { border-left:3px solid var(--attn) }
+.ledger-row small { color:var(--muted) } .ledger-row .ledger-flag { color:var(--attn) }
+.ledger-ask { padding:10px 12px; border-radius:10px; background:var(--attn-bg); border:1px solid var(--attn-line) }
+.ledger-ask p { margin:4px 0 8px }
+.business-handover { display:flex; gap:8px; align-items:center; margin-top:14px }

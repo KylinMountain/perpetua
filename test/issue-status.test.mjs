@@ -9,7 +9,7 @@ test('all three departments share the seven Multica labels', () => {
   assert.equal(shown(engineeringIssueStatus('awaiting_resource')), 'Todo · 等额度');
 });
 
-test('运营部 drafts map each internal state onto a status with the step as a sub-label', () => {
+test('内容创作部 drafts map each internal state onto a status with the step as a sub-label', () => {
   const draft = { draftState: 'failed', draftDetail: 'pending', stage: 'write', jobState: 'pending', jobReason: null, revision: 0,
     cancellation: 'none', publication: null, publicationDetail: null };
   const table = [

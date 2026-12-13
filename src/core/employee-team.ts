@@ -12,9 +12,9 @@ export const inactiveEngineeringOffer = `j.state='offered' AND (r.report_id IS N
   OR EXISTS (SELECT 1 FROM project_directives x WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id
     AND json_extract(x.payload,'$.optionId')!='continue'))`;
 
-export const employeeRoles = ['secretary','product','engineer','qa','editor','reviewer','channel_operator','researcher'] as const;
+export const employeeRoles = ['secretary','product','business_lead','engineer','qa','editor','reviewer','channel_operator','researcher','product_operator'] as const;
 export type EmployeeRole = typeof employeeRoles[number];
-export const employeeDepartments = ['secretary','engineering','operations','lab'] as const;
+export const employeeDepartments = ['secretary','engineering','operations','lab','business'] as const;
 export type EmployeeDepartment = typeof employeeDepartments[number];
 export const employeeStatuses = ['active','suspended','retired'] as const;
 export type EmployeeStatus = typeof employeeStatuses[number];
@@ -25,25 +25,29 @@ export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; departm
   { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
   // Sits with the secretary because priorities span every department. Ranks and recommends only.
   { role:'product',department:'secretary',name:'程远',instructions:'跨研发、运营和实验室排定项目优先级，说清为谁做、值不值得、先做什么和不做什么，把老板的想法整理成能执行的需求；只提建议和排序，不派工、不批准，方向与取舍交老板决定。' },
+  // Sits with the secretary and comes uninvited: where the time goes versus what it earns, who pays for a new idea.
+  { role:'business_lead',department:'secretary',name:'周衡',instructions:'盯住投入和回报：每周对比各项目花掉的时间、提交和调用与它带来的用户、收入和读者；有新项目或新想法时先问谁会用、现在怎么解决、会不会付钱、不写代码能不能先验证；在每次战略会上给出变现路径和第一个客户。主动搜索市场和同类产品找证据。只提建议，不派工、不批准。' },
   { role:'engineer',department:'engineering',name:'陈墨',title:'研发工程师',instructions:'复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。' },
   { role:'qa',department:'engineering',name:'小乔',title:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
   { role:'editor',department:'operations',name:'林晓',title:'内容编辑',instructions:'按写作 skill 把选题写成有版本的稿件：读原帖、评论区和老板给的材料，写读者读得下去的文章；不做事实核实，正文不写核实过程。' },
   { role:'reviewer',department:'operations',name:'许言',title:'内容审稿人',instructions:'独立审阅指定稿件版本：读者读不读得下去、主线与取舍、配图和 AI 味，给出有原文和改法的意见；不核实事实，不替作者改稿或批准发布。' },
   { role:'channel_operator',department:'operations',name:'方宁',title:'渠道运营',instructions:'围绕渠道目标提出候选和排期，按授权办理渠道操作，核对数据口径并复盘；不自动选题、公开发表或推断因果。' },
+  { role:'product_operator',department:'business',name:'江屿',instructions:'运营已经上线的产品：盯可用性、用户与活跃、捐赠与收入、用户反馈；异常立刻报给秘书，每周汇总一次并给出继续、只维护或收尾的建议。默认只读，需要修改交研发部开单，等老板确认；不自动上线收费功能。' },
   { role:'researcher',department:'lab',name:'阿禾',title:'研究／探索员',instructions:'把已授权的想法拆成可验证问题，查一手证据并在预算、期限和停止条件内研究；交付结论、未知和继续或搁置建议。' },
 ];
 const roleDepartment = (role: EmployeeRole) => defaultEmployeeProfiles.find(item => item.role === role)!.department;
-const departmentRole: Record<EmployeeDepartment,EmployeeRole> = { secretary:'secretary',engineering:'engineer',operations:'editor',lab:'researcher' };
+const departmentRole: Record<EmployeeDepartment,EmployeeRole> = { secretary:'secretary',engineering:'engineer',operations:'editor',lab:'researcher',business:'product_operator' };
 const defaultTeams = [
   { id:'engineering',department:'engineering',name:'研发团队',role:'engineer' },
-  { id:'operations',department:'operations',name:'运营部内容团队',role:'channel_operator' },
+  { id:'operations',department:'operations',name:'内容创作部',role:'channel_operator' },
   { id:'lab',department:'lab',name:'实验室探索团队',role:'researcher' },
+  { id:'business',department:'business',name:'运营部',role:'product_operator' },
 ] as const;
 
 const profile = z.strictObject({
   id: id.optional(), name: z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]*$/u, 'single_line'), department: z.enum(employeeDepartments),
   instructions: z.string().trim().max(2000), runtime: z.enum(agentKinds).nullable(),
-  role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(8).optional(),
+  role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(10).optional(),
   expectedVersion: z.number().int().positive().optional(),
 });
 type TeamJob = { id: string; projectId: string; employeeId: string; goal: string; ticketKey: string | null; state: string;
