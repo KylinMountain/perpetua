@@ -64,7 +64,12 @@ test('owner control quarantines one draft package, archives its card, and repeat
   assert.equal(ticketBoard(f.db,'owner',{drafts:f.ops.drafts()},Date.now()).length,0);
   // The persisted move intent still refers to the same tree if a process stopped after rename.
   f.db.prepare("UPDATE ticket_trash SET state='moving' WHERE owner_id='owner' AND ticket_key=?").run(f.key);
+  const recovery=await fetch('http://127.0.0.1:'+server.address().port+'/v1/tickets/trash',
+    {headers:{authorization:'Bearer owner-token'}});
+  assert.deepEqual((await recovery.json()).pending.map(x=>x.key),[f.key]);
+  assert.equal((await (await call()).json()).resuming,true);
   assert.equal((await (await call('POST',{confirmation:preview.confirmation})).json()).status,'archived');
+  assert.deepEqual(f.trash.pending(), []);
   assert.equal(f.ops.startDraftFromLinks({projectId:'wechat',operationId:'fixture-article',title:'fixture',urls:['https://example.test/a']}).draftId,f.draftId);
   assert.equal(f.ops.drafts().length,0);
 });
@@ -80,5 +85,16 @@ test('removal rejects symlinks and any attempted external upload even if no medi
   assert.equal(await readFile(outside,'utf8'),'keep');
   f.db.prepare("UPDATE operations_publications SET attempts=1 WHERE owner_id='owner' AND draft_id=?").run(f.draftId);
   assert.equal(f.trash.preview(f.key).reason,'external_effects_present');
+  assert.equal(await readFile(join(f.source,'final.md'),'utf8'),'# fixture article');
+});
+
+
+test('a registered unassigned session with a null task ref protects its nested working directory',async t=>{
+  const f=await fixture(t);
+  await f.ops.writeChosenDrafts();
+  f.db.prepare(`INSERT INTO workspace_sessions(id,owner_id,scope_kind,backend,integration_ref,node_id,cwd,
+    capabilities,availability,created_at,updated_at) VALUES ('unassigned-fixture','owner','unassigned','dsh','fixture',
+      'local',?,'{}','unassigned',1000,1000)`).run(join(f.source,'sources'));
+  assert.equal(f.trash.preview(f.key).reason,'shared_draft_directory');
   assert.equal(await readFile(join(f.source,'final.md'),'utf8'),'# fixture article');
 });

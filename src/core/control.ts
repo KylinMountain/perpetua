@@ -530,6 +530,8 @@ export function controlServer(governance: Governance, config: {
         await agents().refreshQuotas(true);
         return json(response, 200, agents().overview());
       }
+      if (request.method === 'GET' && url.pathname === '/v1/tickets/trash' && config.ticketTrash)
+        return json(response, 200, {pending:config.ticketTrash.pending()});
       const trash = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})\/trash$/.exec(url.pathname);
       if (trash && config.ticketTrash && (request.method === 'GET' || request.method === 'POST')) {
         const result = request.method === 'GET' ? config.ticketTrash.preview(trash[1]!)

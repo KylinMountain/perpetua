@@ -98,7 +98,7 @@ export class TicketTrash {
         try { canonical = realpathSync(path); } catch { /* check the registered path anyway */ }
         if (inside(canonical,source) || inside(source,canonical)) return denied('shared_draft_directory');
       }
-      if (this.db.prepare(`SELECT 1 FROM workspace_sessions WHERE NOT (owner_id=? AND task_ref='draft:'||?)
+      if (this.db.prepare(`SELECT 1 FROM workspace_sessions WHERE NOT (owner_id=? AND task_ref IS ('draft:'||?))
         AND (cwd=? OR substr(cwd,1,length(?)+1)=?||'/')`).get(...args,source,source,source))
         return denied('shared_draft_directory');
       const tree = manifest(source), stat = stats(source)!;
@@ -111,6 +111,12 @@ export class TicketTrash {
   }
 
   removed(key: string) { return Boolean(this.journal(key)); }
+
+  pending() {
+    return this.db.prepare(`SELECT z.ticket_key AS key,t.title,z.created_at AS startedAt FROM ticket_trash z
+      JOIN tickets t ON t.owner_id=z.owner_id AND t.key=z.ticket_key WHERE z.owner_id=? AND z.state='moving'
+      ORDER BY z.created_at DESC,z.ticket_key`).all(this.owner);
+  }
 
   preview(key: string) {
     const prior = this.journal(key);
