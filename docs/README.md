@@ -12,6 +12,7 @@
 - [运营](20-operations.md) / [ADR 006 素材库浏览与开稿](adr/006-secretary-materials.md) / [ADR 009 首稿一次会话写完](adr/009-one-session-first-draft.md) / [ADR 010 跨平台草稿边界](adr/010-channel-drafts-through-wechatsync.md) / [分析与实验](21-analytics-experiment.md)
 - [基础设施](22-infrastructure.md) / [多节点协议](23-distributed-execution.md)
 - [Owner 体验](16-owner-experience.md) / [接口与事务](13-interfaces.md)
+- [多 Agent 方案协商与评审](proposals/multi-agent-deliberation.md) / [ADR 011 协商与实施授权](adr/011-design-decisions.md)
 - [员工 daemon 使用指南](employee-operations.md)
 - [秘书与部门](24-secretary-departments.md) / [P6 桌面改版](p6-desktop-v2.md)
 - [个人助手与员工团队设计提案](adr/002-employee-work-orders.md)
