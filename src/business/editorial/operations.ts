@@ -2281,7 +2281,11 @@ export class Operations {
       FROM operations_channel_drafts WHERE owner_id=? AND draft_id=? ORDER BY updated_at DESC,rowid DESC`)
       .all(this.ownerId,draftId);
     const channelDraftSyncing = this.channelDraftSyncing?.draftId === draftId ? this.channelDraftSyncing.platform : null;
-    return { draft, source, channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), channelDraftSyncing, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
+    const sessions = (this.config.workspaces?.sessions({ projectId: draft.projectId, taskRef: 'draft:' + draftId }, 25) ?? [])
+      .map(session => ({ backend: session.backend, state: session.state, nativeSessionId: session.nativeSessionId,
+        reason: session.reason, startedAt: session.createdAt, updatedAt: session.updatedAt,
+        attempts: [...new Set(session.uses.flatMap(use => use.attempt === null ? [] : [use.attempt]))] }));
+    return { draft, source, sessions, channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), channelDraftSyncing, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
       ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
       ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,

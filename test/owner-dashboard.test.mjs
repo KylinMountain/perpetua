@@ -795,3 +795,54 @@ test('article page exposes three channel drafts and posts only after explicit co
   assert.match(await link.getAttribute('href'),/^https:\/\/creator\.xiaohongshu\.com\//);
   assert.deepEqual(errors,[]);
 });
+
+test('draft rewrite is explicitly confirmed and earlier native attempts are folded under the same article', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  const token = 'fixture-draft-rewrite';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); storage.close(); });
+  const page = await browser.newPage({ viewport: { width: 390, height: 736 } });
+  const writes = [];
+  const errors = [];
+  let queued = false;
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/v1/operations/drafts/fresh/lifecycle', route => route.fulfill({ json: {
+    draft: { directiveId: 'fresh', state: 'written' },
+    source: { title: '原材料案例', urls: ['https://example.test/source'] },
+    job: { stage: queued ? 'write' : 'review', state: queued ? 'pending' : 'complete', revision: queued ? 4 : 3, ticketKey: 'WW-00042' },
+    sessions: [
+      { backend: 'dsh', state: 'available', startedAt: 3, attempts: [4], nativeSessionId: 'new-session' },
+      { backend: 'dsh', state: 'available', startedAt: 2, attempts: [3], nativeSessionId: 'old-session', reason: 'context_or_backend_changed' },
+    ],
+  }}));
+  await page.route('**/v1/operations/drafts/fresh/article', route => route.fulfill({ status: 404, json: { error: 'draft_text_not_found' } }));
+  await page.route('**/v1/operations/rewrite-draft', route => {
+    writes.push(route.request().postDataJSON());
+    queued = true;
+    return route.fulfill({ json: { ok: true, draftId: 'fresh', revision: 4 } });
+  });
+  await page.goto('http://127.0.0.1:' + server.address().port + '/#/article/fresh');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button', {name: '连接', exact: true}).click();
+  const button = page.getByRole('button', {name: '从原材料重写'});
+  await button.waitFor();
+  const sessions = page.locator('#article-sessions');
+  assert.equal(await sessions.getByText('会话 ID new-session').isVisible(), true);
+  assert.equal(await sessions.getByText('会话 ID old-session').isVisible(), false);
+  await sessions.getByText('历史尝试（1）').click();
+  assert.equal(await sessions.getByText('会话 ID old-session').isVisible(), true);
+  const confirm = page.getByRole('dialog', {name: '确认动作'});
+  await button.click();
+  await confirm.getByText(/不参考现稿或旧审稿报告/).waitFor();
+  assert.deepEqual(writes, []);
+  await confirm.getByRole('button', {name: '返回'}).click();
+  assert.deepEqual(writes, []);
+  await button.click();
+  await confirm.getByRole('button', {name: '确认执行'}).click();
+  await button.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes, [{ draftId: 'fresh', expectedRevision: 3 }]);
+  assert.deepEqual(errors, []);
+});

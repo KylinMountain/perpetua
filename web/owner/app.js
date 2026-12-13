@@ -38,6 +38,11 @@ const reasons = {
   design_missing_researcher:'缺少独立研究员，请在团队设置中指定。',
   design_agent_unavailable:'参与者的执行工具不可用，请检查工具配置。',
   design_source_conflict:'此请求已经登记，不能覆盖原问题。',
+  draft_rewrite_busy: '原来的写稿、审稿或同步还在处理。等它结束后再重写。',
+  draft_rewrite_unavailable: '当前稿单状态不支持重写，请刷新后核对。',
+  draft_already_public: '这篇已公开发表，不能重写覆盖原稿单。',
+  draft_upload_unknown: '上次上传的结果还未核实，先核对草稿箱。',
+  draft_rewrite_no_source: '没有可用的原始材料，无法从头重写。',
   draft_write_retry_state_changed: '稿单状态或材料已变化；没有提交重试。请核对当前状态。',
   idea_not_closable: '这项研究还在执行，或已经收尾。打开最新状态再看。',
   draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
@@ -1803,6 +1808,16 @@ function topicStatus(report) {
   const facts = articleFacts(draft.directiveId);
   const cancellation = articleCancellation(facts);
   if (cancellation) return [cancellation, 'answered'];
+  const attemptActions = byId('article-attempt-actions');
+  attemptActions.replaceChildren();
+  if (!status && !draft?.publicationConfirmedAt && !lifecycle.data?.pendingUploadCheck
+    && (draft?.state === 'written' || draft?.state === 'failed') && ['complete', 'blocked'].includes(job?.state)
+    && lifecycle.data?.publication?.state !== 'publishing') {
+    attemptActions.append(button('从原材料重写', () =>
+      approve('从原材料重写《' + title + '》？不参考现稿或旧审稿报告。旧稿保留，新稿不会自动上传或发表。',
+        () => post('/v1/operations/rewrite-draft', { draftId, ...(Number.isInteger(job.revision) ? { expectedRevision: job.revision } : {}) })), 'secondary small'));
+  }
+  renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
   return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= articleSteps.length ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
@@ -2190,6 +2205,34 @@ function renderChannelDrafts(draftId, lifecycle, ready) {
         box.append(reconcile('owner_verified','确认' + label + '已存'),reconcile('not_saved','确认' + label + '未存'));
       }
     }
+  }
+}
+
+function renderArticleSessions(sessions) {
+  const target = byId('article-sessions');
+  const card = byId('article-session-card');
+  const rows = [...(sessions ?? [])].sort((a, b) => b.startedAt - a.startedAt);
+  card.hidden = !rows.length;
+  const historyOpen = Boolean(target.querySelector('details[open]'));
+  target.replaceChildren();
+  const display = (session, label) => {
+    const row = entry(label + ' · ' + (agents[session.backend] || session.backend),
+      [(ticketSessionLabels[session.state] || session.state), '开始 ' + date(session.startedAt)].join(' · '));
+    if (session.attempts?.length) row.append(node('p', '稿件版本 ' + session.attempts.join('、'), 'muted'));
+    if (session.nativeSessionId) row.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
+    if (session.reason === 'context_or_backend_changed')
+      row.append(node('p', '执行上下文变化，另开会话；仍属于这张稿单。', 'muted'));
+    return row;
+  };
+  if (!rows.length) return;
+  const active = rows.find(s => s.state === 'busy' || s.state === 'unknown' || s.state === 'prepared') ?? rows[0];
+  target.append(display(active, ['busy', 'unknown', 'prepared'].includes(active.state) ? '当前尝试' : '最近一次'));
+  const prior = rows.filter(item => item !== active);
+  if (prior.length) {
+    const details = node('details');
+    details.open = historyOpen;
+    details.append(node('summary', '历史尝试（' + prior.length + '）'), ...prior.map(s => display(s, '历史')));
+    target.append(details);
   }
 }
 
