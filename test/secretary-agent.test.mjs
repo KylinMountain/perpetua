@@ -2182,16 +2182,16 @@ test('the secretary routes an explicit source rewrite to its own durable tool, n
     reviseDraft() { assert.fail('source rewrite used the old revision path'); },
   }});
   const results = [];
-  secretary.say('WW-00024 用原材料重新写，旧稿只备份');
+  secretary.say('WW-12345 用原材料重新写，旧稿只备份');
   replies.push(async tool => {
-    results.push(await tool('rewrite-draft','WW-00024','--note','用原材料重写，旧稿只备份'));
-    results.push(await tool('rewrite-draft','WW-00024','--note','用原材料重写，旧稿只备份'));
+    results.push(await tool('rewrite-draft','WW-12345','--note','用原材料重写，旧稿只备份'));
+    results.push(await tool('rewrite-draft','WW-12345','--note','用原材料重写，旧稿只备份'));
     return '已另排重写，不沿用旧正文。';
   });
   await secretary.answerNext();
   assert.equal(rewrites.length,1,'exact tool replay uses the durable receipt');
   assert.match(rewrites[0].op,/^secretary-/);
-  assert.deepEqual(rewrites[0].input,{draftId:'WW-00024',note:'用原材料重写，旧稿只备份'});
+  assert.deepEqual(rewrites[0].input,{draftId:'WW-12345',note:'用原材料重写，旧稿只备份'});
   assert.equal(results[0].code,0);
   assert.match(results[0].out,/原稿单另排重写.*旧稿保留，未上传/);
   assert.equal(results[1].out,results[0].out);
