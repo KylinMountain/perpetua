@@ -2296,6 +2296,8 @@ function renderArticle(draftId) {
       && !draft?.publicationConfirmedAt && !lifecycle.data.pendingUploadCheck && lifecycle.data.publication?.state !== 'publishing') {
     attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey, draftId), 'secondary small'));
   }
+  if (lifecycle.data?.rewrite)
+    attemptActions.append(node('span', '这是从原材料另写的版本，旧稿文件已保留。', 'muted'));
   renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
   byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
