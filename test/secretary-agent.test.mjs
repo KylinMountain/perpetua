@@ -2174,3 +2174,25 @@ for (const unresolved of [false,true]) test('a contextual owner dispatch plan re
   assert.match(restarted.messages(1,id)[0].reply,unresolved?/原派单结果未确认。没有另开工单/
     :new RegExp('工单 '+before[0].ticketKey+' 已登记'));
 });
+
+test('the secretary routes an explicit source rewrite to its own durable tool, not a revision', async t => {
+  const rewrites = [];
+  const { secretary, replies } = await setup(t,{operations:{
+    rewriteDraft(input, op) { rewrites.push({input,op}); return {ok:true,draftId:'draft-1',revision:4}; },
+    reviseDraft() { assert.fail('source rewrite used the old revision path'); },
+  }});
+  const results = [];
+  secretary.say('WW-00024 用原材料重新写，旧稿只备份');
+  replies.push(async tool => {
+    results.push(await tool('rewrite-draft','WW-00024','--note','用原材料重写，旧稿只备份'));
+    results.push(await tool('rewrite-draft','WW-00024','--note','用原材料重写，旧稿只备份'));
+    return '已另排重写，不沿用旧正文。';
+  });
+  await secretary.answerNext();
+  assert.equal(rewrites.length,1,'exact tool replay uses the durable receipt');
+  assert.match(rewrites[0].op,/^secretary-/);
+  assert.deepEqual(rewrites[0].input,{draftId:'WW-00024',note:'用原材料重写，旧稿只备份'});
+  assert.equal(results[0].code,0);
+  assert.match(results[0].out,/原稿单另排重写.*旧稿保留，未上传/);
+  assert.equal(results[1].out,results[0].out);
+});

@@ -294,6 +294,21 @@ export function briefPrompt(input: { words: string; urls: string[]; research?: s
   ].join('\n');
 }
 
+function sourceRewritePrompt(input: { note?: string | null; originalWords?: string; urls: string[]; research?: string[]; engineering: boolean },
+  skills: { writer?: string; reviewer?: string }) {
+  return [
+    '老板要求从原始材料重写。不要查找或引用旧稿、旧提纲、旧审稿意见或旧图，也不要沿用旧稿角度。',
+    '先读下列原始材料，再自行选择能成立的角度和结构。打不开材料就报告缺口，不要凭空写。',
+    input.note ? '这次要求：' + input.note : '',
+    input.originalWords ? '原始口述材料：\n' + input.originalWords : '',
+    ...input.urls.map(url => '原始链接：' + url),
+    ...(input.research ?? []).map(key => '冻结的研究材料：sources/lab-' + key + '.json'),
+    input.engineering ? '原始研发交付：sources/engineering.json。' : '',
+    '把全新正文存到本篇目录的 final.md；将确实读到的来源文字快照保存到 sources/，配图和排版也从这版重新生成。',
+    `用${skills.writer ? ' '+skills.writer+' ' : '写作 '}skill 写，写完用${skills.reviewer ? ' '+skills.reviewer+' ' : '审稿 '}skill 核对这版，再做排版。只交稿，不上传或发布。`,
+  ].filter(Boolean).join('\n');
+}
+
 export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string, revision?: { ownerNote?: string | null; report?: string; current?: string }, engineering = false) {
   const research = topic.research ?? [];
   const original = !topic.urls.length && !research.length && !engineering;
@@ -1512,7 +1527,7 @@ export class Operations {
       const job = this.db.prepare('SELECT stage,state,title,revision FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null; revision: number } | undefined;
       if (job?.stage === 'review' && job.state === 'blocked') {
         // A revision whose hand-off was blocked goes back to the Owner; it is not reviewed a second time.
-        const handOff = Number(this.job(directiveId)?.revision ?? 0) > 0 && this.hasBoundReview(directiveId);
+        const handOff = job.revision > 0 && !this.isSourceRewrite(directiveId, job.revision) && this.hasBoundReview(directiveId);
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason=?,updated_at=? WHERE owner_id=? AND draft_id=?")
           .run(handOff ? 'revision_finalization' : initiator === 'department' ? 'automatic_review_recovery' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
         if (!handOff) this.supersedeDraftReports(directiveId);
@@ -1533,6 +1548,14 @@ export class Operations {
       // Image rejection is a known input failure, not a signal to invoke the same writer again.
       // A checked recovery of intact files has already been handled above; never silently rewrite the rest.
       if (draft.detail === 'image_unscreenable') return false;
+      if (job?.revision && this.isSourceRewrite(directiveId, job.revision)) {
+        // Only an explicit Owner retry may start another clean rewrite after a confirmed stop.
+        if (initiator !== 'owner' || !this.writerExitWithoutPackage(directiveId)) return false;
+        const current = this.job(directiveId);
+        if (!current || this.hasRetainedManuscript(current.directory)) return false;
+        this.queueSourceRewrite(current, current.owner_note ?? null);
+        return true;
+      }
       if (job?.revision && this.writerExitWithoutPackage(directiveId)) {
         // A confirmed unsuccessful revision must not fall through to the first-draft rewrite path.
         // Keep the manuscript and the same review instructions, and give the next attempt its own receipt.
@@ -1601,7 +1624,7 @@ export class Operations {
       const job = this.db.prepare('SELECT stage,state,title,revision FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null; revision: number } | undefined;
       if (!draft?.directory || draft.state !== 'failed' || job?.stage !== 'write' || job.state !== 'blocked') return false;
       const article = this.completedArticle(this.projectPath(draft.project_id, draft.directory), verifiedReceipt);
-      if (article === undefined) return false;
+      if (article === undefined || this.identicalRewrite({draft_id:directiveId,revision:job.revision},article)) return false;
       // A revision has to leave something new behind. Compare with the folder this turn started from; a draft written
       // before baselines were recorded falls back to the text the reviewer read.
       if (Number(job.revision) > 0) {
@@ -1669,7 +1692,8 @@ export class Operations {
 
   /** A verified write schedules a local handoff, never an independent model call. */
   private finishWrite(job: { draft_id: string; revision?: number }, title: string) {
-    const reason = Number(job.revision)>0 && this.hasBoundReview(job.draft_id) ? 'revision_finalization' : 'writer_handoff';
+    const reason = Number(job.revision)>0 && !this.isSourceRewrite(job.draft_id, Number(job.revision))
+      && this.hasBoundReview(job.draft_id) ? 'revision_finalization' : 'writer_handoff';
     this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason=?,title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
       .run(reason,title,this.now(),this.ownerId,job.draft_id);
   }
@@ -1677,8 +1701,8 @@ export class Operations {
   /** Whether the article in the draft folder is still the exact text the last review read. Legacy packages
    * carry the text; reference packages carry its digest, so both old records and current ones can answer this. */
   private unchangedSinceReview(directiveId: string, article: string) {
-    const row = this.db.prepare(`SELECT snapshot_json FROM content_reviews WHERE owner_id=? AND draft_id=?
-      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, directiveId) as { snapshot_json: string } | undefined;
+    const row = this.db.prepare(`SELECT snapshot_json FROM content_reviews WHERE owner_id=? AND draft_id=? AND rowid>?
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, directiveId, this.sourceRewriteReviewCutoff(directiveId)) as { snapshot_json: string } | undefined;
     if (!row) return false;
     try {
       const frozen = JSON.parse(row.snapshot_json) as { markdown?: { text?: string; digest?: string } };
@@ -2263,9 +2287,12 @@ export class Operations {
       FROM operations_draft_jobs j LEFT JOIN operations_draft_assignments a ON a.owner_id=j.owner_id AND a.draft_id=j.draft_id
       WHERE j.owner_id=? AND j.draft_id=?`).get(this.ownerId,draftId);
     const publication = this.db.prepare('SELECT state,detail FROM operations_publications WHERE owner_id=? AND draft_id=?').get(this.ownerId,draftId);
+    const rewrite = job ? this.db.prepare(`SELECT prior_directory AS priorDirectory
+      FROM operations_draft_rewrites WHERE owner_id=? AND draft_id=? AND revision=?`).get(this.ownerId,draftId,Number(job.revision)) : undefined;
     const savedReview = this.db.prepare(`SELECT review_id AS reviewId,state,agent,finished_at AS finishedAt,
         reviewer_employee_id AS reviewerEmployeeId,result_json,request_digest
-      FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
+      FROM content_reviews WHERE owner_id=? AND draft_id=? AND rowid>? ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+      .get(this.ownerId,draftId,this.sourceRewriteReviewCutoff(draftId));
     // Keep the obsolete attempt in history, but don't make it the current step of an Owner-ready draft.
     const oldAutomaticWait = ['writer_handoff','owner_draft_ready'].includes(String(job?.reason))
       && savedReview?.state==='waiting' && savedReview.request_digest==null;
@@ -2291,7 +2318,7 @@ export class Operations {
       .map(session => ({ backend: session.backend, state: session.state, nativeSessionId: session.nativeSessionId,
         reason: session.reason, startedAt: session.createdAt, updatedAt: session.updatedAt,
         attempts: [...new Set(session.uses.flatMap(use => use.attempt === null ? [] : [use.attempt]))] }));
-    return { draft, source, sessions, channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), channelDraftSyncing, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
+    return { draft, source, sessions, ...(rewrite ? { rewrite: { priorRetained: true } } : {}), channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), channelDraftSyncing, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
       ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
       ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,
@@ -2317,6 +2344,8 @@ export class Operations {
       CASE WHEN j.execution_lane='pika' THEN 'blocked' ELSE j.state END AS jobState,
       CASE WHEN j.execution_lane='pika' THEN 'editorial_pilot_retired' ELSE j.reason END AS jobReason,j.revision,
       ${editorialNativePhaseSql} AS nativePhase,
+      EXISTS (SELECT 1 FROM operations_draft_rewrites rw WHERE rw.owner_id=d.owner_id AND rw.draft_id=d.directive_id
+        AND rw.revision=j.revision) AS sourceRewrite,
       a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail,
       EXISTS (SELECT 1 FROM article_links l WHERE l.owner_id=d.owner_id AND l.draft_id=d.directive_id) AS publicArticle,
       c.confirmed_at AS publicationConfirmedAt, (${confirmablePublication}) AS canConfirmPublication,
@@ -2328,11 +2357,11 @@ export class Operations {
       WHERE d.owner_id=? AND NOT EXISTS (SELECT 1 FROM ticket_trash z WHERE z.owner_id=d.owner_id AND z.draft_id=d.directive_id)
       ${draftId === undefined ? '' : 'AND d.directive_id=?'} ORDER BY d.started_at DESC LIMIT ?`)
       .all(...(draftId === undefined ? [this.ownerId, limit] : [this.ownerId, draftId, limit]))
-      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, nativePhase, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
+      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, sourceRewrite, nativePhase, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
         canConfirmPublication: Boolean(canConfirmPublication && !publicArticle && row.publicationConfirmedAt === null),
         ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
-          nativePhase:nativePhase as string|null,
+          nativePhase:nativePhase as string|null, sourceRewrite:Boolean(sourceRewrite),
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
           publicArticle: Boolean(publicArticle), ownerConfirmedPublication: row.publicationConfirmedAt !== null,
           turnRunning: this.draftChecks.get(String(row.directiveId))?.running,
@@ -3088,6 +3117,7 @@ export class Operations {
       const choice = this.choiceFor(job.draft_id);
       const editorial = this.editorial(job.draft_id);
       const brief = this.ownerBrief(job.draft_id);
+      const rewrite = this.isSourceRewrite(job.draft_id, job.revision);
       // His own links and angle are the topic when he asked to write straight from them.
       const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
         : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls, ...(brief.research.length ? { research: brief.research } : {}),
@@ -3122,22 +3152,25 @@ export class Operations {
         await mkdir(job.directory, { recursive: true });
         this.config.workspaces?.registerExecutionDirectory({ projectId: job.project_id, path: job.directory, purpose: 'draft' });
         const skill = this.config.skillFor?.('operations.writer');
-        const previous = job.revision ? this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
-          AND state IN ('passed','rejected') AND result_json IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id) : undefined;
-        const currentArticle = job.revision ? this.completedArticle(job.directory, true) : undefined;
-        const revision = job.revision ? { ownerNote: job.owner_note,
+        const previous = job.revision && !rewrite ? this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=? AND rowid>?
+          AND state IN ('passed','rejected') AND result_json IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id, this.sourceRewriteReviewCutoff(job.draft_id)) : undefined;
+        const currentArticle = job.revision && !rewrite ? this.completedArticle(job.directory, true) : undefined;
+        const revision = job.revision && !rewrite ? { ownerNote: job.owner_note,
           report: previous ? reviewReport(String(previous.result_json)) : undefined,
           ...(currentArticle && Buffer.byteLength(currentArticle) <= 64 * 1024 ? { current: currentArticle.trimEnd() } : {}) } : undefined;
         const firstDraft = !revision && !editorial;
-        let prompt = firstDraft
+        let prompt = rewrite ? sourceRewritePrompt({
+          note: job.owner_note, originalWords: !topic.urls.length && !brief?.research.length && !editorial ? brief?.note : undefined,
+          urls: topic.urls, research: brief?.research, engineering: Boolean(editorial),
+        }, { writer: skill, reviewer: this.config.skillFor?.('operations.reviewer') }) : firstDraft
           ? briefPrompt({ words: brief ? ownerWords(brief) : '写一篇公众号：' + topic.title + '\n' + topic.angle,
             urls: topic.urls, research: brief?.research }, { writer: skill, reviewer: this.config.skillFor?.('operations.reviewer') })
           : writerPrompt(topic, skill, revision, Boolean(editorial));
-        if (!firstDraft || editor.instructions?.trim() || editor.memories?.length) prompt += '\n\n适用的编辑说明：' + JSON.stringify({
-          name: editor.name, instructions: editor.instructions, memories: editor.memories,
+        if (!firstDraft || editor.instructions?.trim() || (!rewrite && editor.memories?.length)) prompt += '\n\n适用的编辑说明：' + JSON.stringify({
+          name: editor.name, instructions: editor.instructions, ...(!rewrite ? { memories: editor.memories } : {}),
         });
         // He asked for this article himself: his own words about what he wants are part of the brief.
-        if (!firstDraft && brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
+        if (!rewrite && !firstDraft && brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
         if (writer.kind === 'dsh' && !this.config.runWriter && needsWriterStaging(job.directory)) {
           prepareWriterStaging(job.directory);
           prompt += '\n\n' + writerStagingNote(job.directory);
@@ -3159,8 +3192,12 @@ export class Operations {
             .catch(error=>{if(error.code !== 'EEXIST') throw error;});
           if (!this.researchFilesMatch(job.draft_id,job.directory)) return this.block(job,'稿件中的研究来源与冻结的交接记录不符。');
         }
-        const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision, employee: editor,
-          topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };
+        const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision,
+          employee: rewrite ? { ...editor, memories: [] } : editor,
+          ...(rewrite ? { mode: 'source_rewrite', topic: { urls: topic.urls, research: brief?.research },
+            note: job.owner_note, originalWords: !topic.urls.length && !brief?.research.length && !editorial ? brief?.note : undefined }
+            : { topic, priorReview: previous?.result_json ?? null }),
+          source: editorial ? JSON.parse(editorial.material) : null };
         // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
         const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
@@ -3172,10 +3209,10 @@ export class Operations {
         // An already-recorded operation must replay with its original mode even after a status update.
         const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery' || job.reason === 'explicit_revision_retry' || job.reason === 'explicit_revision_handoff';
         const sessionMode = this.config.workspaces?.sessionModeForOperation(operationId)
-          ?? (freshRecovery || freshWriteRetry ? 'new' : 'auto');
+          ?? (rewrite || freshRecovery || freshWriteRetry ? 'new' : 'auto');
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
-          : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+          : !rewrite && root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         // A retry still uses the project workspace. Give the writer one path relative to the
         // actual tool working directory instead of asking it to reconstruct a long absolute path.
@@ -3230,7 +3267,8 @@ export class Operations {
           admit: (invoke, commitLaunch, prepareLaunch) => departmentCall(this.db,this.ownerId,job!.project_id,'operations.writer',writer.kind,
             undefined,invoke,()=>this.now(),signal,commitLaunch,prepareLaunch),
           invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, writerInput, signal, record,
-            { ...turn, ...this.desktopLabels(job!.project_id, (job!.revision ? '改稿：' : '写稿：') + topic.title) }),
+            { ...turn, ...this.desktopLabels(job!.project_id, (rewrite ? '从原材料重写：' : job!.revision ? '改稿：' : '写稿：') +
+              (rewrite ? this.draftLabel(job!.draft_id) : topic.title)) }),
         });
         const packet=z.strictObject({baseDigest:z.string().regex(/^[a-f0-9]{64}$/),title:z.string().trim().min(1).max(160),
           markdown:z.string().trim().min(100).max(64*1024)}).safeParse(text===undefined?undefined:jsonObject(text));
@@ -3264,7 +3302,13 @@ export class Operations {
         if (handedOff || replayedHandoff) await preserveDraftFiles(evidence,
           {operationId:operationId+':handed-off',projectId:job.project_id,employeeId:editor.id,taskRef},
           job.directory,relativePath+'/handed-off');
-        if (!this.completedArticle(job.directory, true)) {
+        const completed = this.completedArticle(job.directory, true);
+        if (rewrite && completed && this.identicalRewrite(job,completed)) {
+          this.db.prepare("UPDATE operations_drafts SET state='failed',detail='unchanged_revision',finished_at=? WHERE owner_id=? AND directive_id=?")
+            .run(this.now(),this.ownerId,job.draft_id);
+          return this.block(job,'重写交回的文字与上版相同，未接收为新版本。原稿保留。','revision_unchanged');
+        }
+        if (!completed) {
           const finished = this.config.workspaces?.sessionForOperation(operationId)?.uses.find(use => use.operationId === operationId);
           if (writer.kind === 'dsh' && finished?.state === 'finished' && finished.receipt?.outcome === 'completed') {
             return this.governance.departmentTransaction(() => {
@@ -3394,7 +3438,8 @@ export class Operations {
     if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.digest === editorialDigest))
       return this.block(job, '稿件中的研发来源与交接记录不符。');
     const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,snapshot_json,author_employee_id,reviewer_employee_id,operation_id
-      FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
+      FROM content_reviews WHERE owner_id=? AND draft_id=? AND rowid>? ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+      .get(this.ownerId, job.draft_id,this.sourceRewriteReviewCutoff(job.draft_id));
     const sameAssignment = old?.author_employee_id === assignment.author_employee_id
       && old?.reviewer_employee_id === assignment.reviewer_employee_id;
     if (job.reason === 'review_finalization') {
@@ -3718,7 +3763,8 @@ export class Operations {
       if (writerHandoff) this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=?
         AND fact_key=? AND superseded_at IS NULL AND json_extract(body,'$.causationId')=?`)
         .run(this.now(),this.ownerId,'wechat-draft-'+job.draft_id.slice(0,32),job.draft_id);
-      const opening = writerHandoff ? `《${frozen.title}》${job.revision > 0 ? '改好了' : '写好了'}。稿件在 ${where}。`
+      const opening = writerHandoff ? `《${frozen.title}》${this.isSourceRewrite(job.draft_id, job.revision)
+        ? '已从原材料重写' : job.revision > 0 ? '改好了' : '写好了'}。稿件在 ${where}。`
         : revised ? `《${frozen.title}》按你的意思改好了，没有再审稿。稿件在 ${where}。`
         : `《${frozen.title}》审完了，审稿报告在文章页。稿件在 ${where}。`;
       const question = uploadDigest
@@ -3754,6 +3800,87 @@ export class Operations {
     return true;
   }
 
+  private isSourceRewrite(draftId: string, revision: number) {
+    return revision > 0 && Boolean(this.db.prepare(`SELECT 1 FROM operations_draft_rewrites
+      WHERE owner_id=? AND draft_id=? AND revision=?`).get(this.ownerId,draftId,revision));
+  }
+
+  /** Open a new takes-from-source revision on the same ticket. A pending rewrite is not permission
+   * to cancel work, change a public article, or decide anything on the remote draft box. */
+  rewriteDraft(raw: unknown, requestOperationId?: string) {
+    const data = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional(),
+      expectedRevision: z.number().int().nonnegative().optional() }).parse(raw);
+    const draftId = new TicketIndex(this.db,this.ownerId).recordId('draft',data.draftId);
+    const unavailable = (error: string, why: string) => ({ok:false as const,error,why});
+    return this.governance.departmentTransaction(() => {
+      if (requestOperationId) {
+        const saved = this.db.prepare('SELECT draft_id,revision FROM operations_draft_rewrites WHERE owner_id=? AND request_operation_id=?')
+          .get(this.ownerId,requestOperationId);
+        if (saved?.draft_id === draftId) return {ok:true as const,draftId,revision:Number(saved.revision)};
+        if (saved) return unavailable('draft_rewrite_unavailable','本次操作已绑定另一张稿单，未重写。');
+      }
+      const job = this.job(draftId);
+      if (!job || !this.draftEligible(job))
+        return unavailable('draft_rewrite_unavailable','原稿单不可用；请刷新核对。');
+      if (data.expectedRevision !== undefined && data.expectedRevision !== job.revision)
+        return unavailable('draft_version_changed','稿件版本已变化，请刷新确认后再重写。');
+      if (this.isPublicDraft(draftId))
+        return unavailable('draft_already_public','已公开发表的文章不会在原稿单上重写。');
+      if (this.uploadNeedsReconciliation(draftId))
+        return unavailable('draft_upload_unknown','上次上传结果未确认，请先核对公众号草稿箱。');
+      const publishing = this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state='publishing'").get(this.ownerId,draftId);
+      const distributing = this.channelDraftSyncing?.draftId === draftId || this.db.prepare(`SELECT 1 FROM operations_channel_drafts
+        WHERE owner_id=? AND draft_id=? AND state='pending_receipt'`).get(this.ownerId,draftId);
+      if (publishing || distributing || this.activeDrafts.has(draftId) || this.hasUnconfirmedDraftExit(draftId)
+        || !['complete','blocked'].includes(job.state))
+        return unavailable('draft_rewrite_busy','这张稿单仍在写、审、上传或等待上一轮回执；没有重写或中断原任务。');
+      const brief = this.ownerBrief(draftId), choice = this.choiceFor(draftId);
+      if (!this.editorial(draftId) && !brief?.note?.trim() && !brief?.urls.length && !brief?.research.length
+        && !(choice && this.chosenTopic(choice)?.urls.length))
+        return unavailable('draft_rewrite_no_source','原稿单没有可重写的原始素材；请先补原文或原始链接。');
+      const revision = this.queueSourceRewrite(job,data.note ?? null,requestOperationId);
+      return {ok:true as const,draftId,revision};
+    });
+  }
+
+  private queueSourceRewrite(job: DraftJob, note: string | null, requestOperationId?: string) {
+    const prior = job.originalDirectory ?? job.directory;
+    const target = join(dirname(prior),'rewrite-'+randomUUID());
+    const revision = Number(job.revision) + 1, now = this.now();
+    const lastReview = this.db.prepare('SELECT coalesce(max(rowid),0) AS rowId FROM content_reviews WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId,job.draft_id);
+    // Inspect only the existing final file. completedArticle also imports DSH staging, which
+    // would mutate the backup simply because the Owner asked to work on a separate version.
+    let priorText: string | undefined;
+    try {
+      const root = realpathSync(job.directory), path = join(root,'final.md'), info = lstatSync(path);
+      if (info.isFile() && info.size <= 1024 * 1024 && realpathSync(path) === path) priorText = readFileSync(path,'utf8');
+    } catch { /* Missing old output does not prevent work from the original materials. */ }
+    const previous = this.db.prepare(`SELECT prior_manuscript_digest FROM operations_draft_rewrites
+      WHERE owner_id=? AND draft_id=? AND revision=?`).get(this.ownerId,job.draft_id,job.revision);
+    const priorDigest = priorText ? contentDigest(priorText.trim())
+      : typeof previous?.prior_manuscript_digest === 'string' ? previous.prior_manuscript_digest : null;
+    this.db.prepare('INSERT INTO operations_draft_rewrites VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(this.ownerId,job.draft_id,revision,prior,target,now,requestOperationId ?? null,Number(lastReview?.rowId ?? 0),priorDigest);
+    this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
+      .run(target,now,this.ownerId,job.draft_id);
+    this.db.prepare(`UPDATE operations_draft_jobs SET stage='write',state='pending',reason='owner_source_rewrite',
+      retry_at=NULL,revision=?,owner_note=?,no_delivery_recovery_operation=NULL,updated_at=? WHERE owner_id=? AND draft_id=?`)
+      .run(revision,note,now,this.ownerId,job.draft_id);
+    this.supersedeDraftReports(job.draft_id);
+    this.db.prepare(`UPDATE operations_publications SET state='held',detail='rewriting',
+      uploaded_report_id=coalesce(uploaded_report_id,CASE WHEN state='published' THEN report_id END),
+      uploaded_at=coalesce(uploaded_at,CASE WHEN state='published' THEN finished_at END)
+      WHERE owner_id=? AND draft_id=? AND state<>'publishing'`).run(this.ownerId,job.draft_id);
+    return revision;
+  }
+
+  private identicalRewrite(job: {draft_id: string; revision: number}, text: string) {
+    const prior = this.db.prepare(`SELECT prior_manuscript_digest FROM operations_draft_rewrites
+      WHERE owner_id=? AND draft_id=? AND revision=?`).get(this.ownerId,job.draft_id,job.revision);
+    return typeof prior?.prior_manuscript_digest === 'string' && prior.prior_manuscript_digest === contentDigest(text.trim());
+  }
+
   /** The Owner read the review (or the article) and asked for a revision, in his own words or none. */
   reviseDraft(raw: unknown) {
     const { draftId, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
@@ -3782,16 +3909,22 @@ export class Operations {
     });
   }
 
+  private sourceRewriteReviewCutoff(draftId: string) {
+    return Number(this.db.prepare(`SELECT coalesce(max(prior_review_rowid),0) AS last FROM operations_draft_rewrites
+      WHERE owner_id=? AND draft_id=?`).get(this.ownerId,draftId)?.last ?? 0);
+  }
+
   private hasBoundReview(draftId: string) {
     const reports = this.db.prepare(`SELECT review_id,package_digest,result_json FROM content_reviews
-      WHERE owner_id=? AND draft_id=? AND state IN ('passed','rejected') AND result_json IS NOT NULL`).all(this.ownerId,draftId);
+      WHERE owner_id=? AND draft_id=? AND rowid>? AND state IN ('passed','rejected') AND result_json IS NOT NULL`)
+      .all(this.ownerId,draftId,this.sourceRewriteReviewCutoff(draftId));
     return reports.some(row => !!parseSavedContentReview(String(row.result_json),
       {packageDigest:String(row.package_digest)},String(row.review_id),true));
   }
 
   private hasReview(draftId: string) {
     return Boolean(this.db.prepare(`SELECT 1 FROM content_reviews WHERE owner_id=? AND draft_id=? AND state IN ('passed','rejected')
-      AND result_json IS NOT NULL`).get(this.ownerId, draftId));
+      AND rowid>? AND result_json IS NOT NULL`).get(this.ownerId, draftId,this.sourceRewriteReviewCutoff(draftId)));
   }
 
 

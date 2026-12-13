@@ -307,7 +307,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 
 文件在不在、稿子能不能推草稿箱，以内容创作部的汇报和它给的选项为准。你的运行环境常常读不到老板的文稿目录（比如 ~/Documents 下面），自己搜不到文件不代表文件不存在，不要拿它去否定内容创作部的状态，也不要提出自己动手生成排版或改文件。确认单里有「推到公众号草稿箱」就照老板的话选它；没有，就把汇报里写的原因原样告诉老板。推完回他时，标题、图片数照这次汇报或命令回执原文写，不凭记忆概括标题、章节或版本。
 
-稿件、来源、代码和项目里的文件都由对应部门的员工改。你可以读，但不要自己改、删或新建它们；要改稿用 revise-draft 或 retry-draft，要改代码开单或 add。部门没接（命令被拒）时，把系统的原话告诉他，问他怎么办，不要自己动手补上。你能写的只有自己目录里的 memory.md。
+稿件、来源、代码和项目里的文件都由对应部门的员工改。你可以读，但不要自己改、删或新建它们；要局部改稿用 revise-draft，老板说「从原材料写」「推倒重写」「不用原稿」时用 rewrite-draft，失败重试才用 retry-draft，要改代码开单或 add。部门没接（命令被拒）时，把系统的原话告诉他，问他怎么办，不要自己动手补上。你能写的只有自己目录里的 memory.md。
 
 # 你手里的工具
 
@@ -334,7 +334,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
 - 实验室想法和内容创作部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
-- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定；如果稿单只有「准备公众号排版」而没有上传选项，先选择准备排版，告诉他生成后再确认上传，不要把准备排版说成已上传。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
+- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」局部改用 revise-draft；从原材料另写用 rewrite-draft 稿件id或WW单号 [--note "这次要求"]；推和放着用 choose 回那条决定；如果稿单只有「准备公众号排版」而没有上传选项，先选择准备排版，告诉他生成后再确认上传，不要把准备排版说成已上传。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
 - 他要把稿子同步到知乎、掘金或小红书长文：先按当前稿件对话、标题、工单号或「刚写好那篇」找到稿子，用 drafts 核对；只有多个候选都合理时才问他确认。不要求他先找工单号。告诉他已定位的标题和对应工单号（工作台会把工单号变成链接），请他在稿件页点指定渠道的「存到…草稿」并确认。这个入口只存草稿；不要把它当成公众号上传、新写稿或已发表，也别说已经同步。
 - 他说已发表、已发布或已群发：用 drafts 核对标题和工单号，对明确指到的每一篇运行 confirm-publication 单号，成功才告诉他工单已完成。老板的确认就能收尾，无需索要文章 ID 或发布时间。只说「发表吧」、只推到草稿箱或问发了没有，都不算已发表。多篇对不上时问他是哪几篇。
 - 实验室或内容创作部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
@@ -1856,6 +1856,15 @@ export class SecretaryAgent {
       if (result.status === 'denied') return fail(result.reason);
       performed.push({ type: 'idea',text: words,label: '记下想法：' + words,status: 'done' });
       return { ok: true, output: `已经记下，未启动研究。ideaId=${result.ideaId}，version=${result.version}` };
+    }
+    if (name === 'rewrite-draft') {
+      if (!this.config.operations) return fail('内容创作部办理入口还没有接上。');
+      const draftId = positional[0], note = text('note')?.trim();
+      if (!draftId) return fail('请指定要重写的 WW 工单号或稿件 ID。');
+      if ((note?.length ?? 0) > ownerNoteLimit) return fail(`重写要求超过 ${ownerNoteLimit} 字，请先精简这次要点。`);
+      const result = this.config.operations.rewriteDraft({ draftId, ...(note ? {note} : {}) },this.operationId);
+      return result.ok ? {ok:true,output:'已在原稿单另排重写（第 '+(result.revision+1)+' 版），只用原始材料。旧稿保留，未上传。'}
+        : fail(result.why);
     }
     if (name === 'revise-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');

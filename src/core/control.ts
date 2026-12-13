@@ -560,6 +560,10 @@ export function controlServer(governance: Governance, config: {
         const ok = operations().followup.record(await body(request));
         return json(response, ok ? 200 : 409, { ok });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/rewrite-draft') {
+        const result = operations().rewriteDraft(await body(request));
+        return json(response, result.ok ? 200 : 409, result);
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
         const { draftId, checked, expectedStoppedWriteUpdatedAt } = z.strictObject({
           draftId: id, checked: z.literal(true).optional(), expectedStoppedWriteUpdatedAt: z.number().int().nonnegative().optional(),
