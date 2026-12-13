@@ -81,7 +81,7 @@ export class TicketPullRequestWatcher {
       JOIN projects p ON p.owner_id=t.owner_id AND p.id=t.project_id AND p.state='active'
       LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       LEFT JOIN engineering_delivery j ON j.owner_id=t.owner_id AND j.ticket_key=t.key
-      WHERE t.owner_id=? AND t.record_kind='engineering' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'
+      WHERE t.owner_id=? AND t.record_kind='engineering' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering') IN ('engineering','business')
         AND (j.state NOT IN ('done','cancelled')
         OR EXISTS (SELECT 1 FROM ticket_pull_requests r WHERE r.owner_id=t.owner_id AND r.ticket_key=t.key AND r.observed_state='open'))`)
       .all(this.owner) as Array<{ project_id: string; workspace: string }>;

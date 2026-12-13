@@ -544,7 +544,9 @@ export class DesignWork {
       : row.subject ? this.rounds(row).at(-1)!.revision : this.store(row).get(row.room,owner)?.revision ?? null;
     const inputVersion=digest([revision,prompt,person]);
     const department=this.mandate(row.project)?.department;
-    const role=!row.project?'secretary.discussion':department==='operations'?'operations.design':department==='lab'?'lab.design':'engineering.design';
+    // Each department pays for its own meetings; a 运营部 product's meetings never draw on 研发部's daily calls.
+    const role=!row.project?'secretary.discussion':department==='operations'?'operations.design':department==='lab'?'lab.design':
+      department==='business'?'business.design':'engineering.design';
     return departmentCall(db,owner,row.project,role,agent.kind,this.config.checkQuota,async record=>{
       let reply:DesignReply;
       try {
@@ -589,7 +591,7 @@ export class DesignWork {
     },this.now,signal,callId=>{
       const fresh=this.row(row.room)!;
       if(fresh.version!==row.version || fresh.active || fresh.due<=this.now() || !this.current(fresh)) fail('design_changed');
-      const start=beginExecution(db,{ownerId:owner,domain:!row.project?'lab':department==='operations'?'editorial':department==='lab'?'lab':'engineering',taskId:'design-'+row.room,operationId:operation,
+      const start=beginExecution(db,{ownerId:owner,domain:!row.project || department==='business'?'lab':department==='operations'?'editorial':department==='lab'?'lab':'engineering',taskId:'design-'+row.room,operationId:operation,
         inputVersion,lane:'pika',resources:[],parallelLimit:this.config.slots ?? 2,provider:{key:agent.kind,limit:2},
         costRef:callId,now:this.now()});
       if(start.status!=='committed') fail('design_busy');
@@ -935,7 +937,9 @@ export class DesignWork {
         this.verifyEvidence(row,state!);
       }
       const scope=this.mandate(project);
-      if(!scope || scope.department!==kind || scope.version!==data.projectVersion ||
+      // A product run by 运营部 still takes engineering tickets; that is how its fixes reach 研发部.
+      const accepts=scope && (scope.department===kind || (kind==='engineering' && scope.department==='business'));
+      if(!scope || !accepts || scope.version!==data.projectVersion ||
         this.db.prepare("SELECT 1 FROM responsibility_transfers WHERE owner_id=? AND project_id=? AND state='pending'")
           .get(this.owner,project)) fail('discussion_target_changed');
       return digest(scope);

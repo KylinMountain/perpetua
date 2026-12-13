@@ -805,3 +805,21 @@ test('workshop floor in the workbench: note, whiteboard, clarification, owner ca
     assert.deepEqual(errors,[]);
   }catch(error){await shot('workshop-problem');console.log(errors,await page.locator('body').innerText().then(x=>x.slice(-900)));throw error;}
 });
+
+test('a product handed to 运营部 still takes an engineering ticket, and its meetings bill 运营部',async t=>{
+  const f=await fixture(t,{answer:({stage})=>thoughts[stage]});
+  const {post}=await discussionServer(f,t);
+  const version=f.governance.status(owner).find(p=>p.id===project).version;
+  assert.equal(f.governance.command(owner,{version:1,type:'RecordProjectDirective',projectId:project,commandId:'to-business',
+    expectedVersion:version,payload:{kind:'handover',payload:{department:'business'}}}).verdict,'allow');
+  const {room}=f.service.create({...thoughtInput(f),project,source:'business-room'});
+  await f.drain();
+  const row=f.service.list(undefined,room)[0];
+  assert.equal(row.stage,'concluded');
+  assert.ok(f.db.prepare("SELECT count(*) AS n FROM department_calls WHERE role='business.design'").get().n>0);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM department_calls WHERE role='engineering.design'").get().n,0);
+  const result=await post(conversion(f,row,'engineering',project));
+  assert.equal(result.status,200,JSON.stringify(result));
+  assert.ok(result.ticket);
+  assert.equal(f.count(),1);
+});

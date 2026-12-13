@@ -1990,6 +1990,16 @@ const migrations = [
   ALTER TABLE project_department_next RENAME TO project_department;
   CREATE INDEX project_department_pauses ON project_department(pause_until) WHERE pause_until IS NOT NULL;
   `,
+  // 运营部 pays for its own meetings, so it can carry a daily call limit like the other departments.
+  `
+  CREATE TABLE department_call_limits_next (
+    owner_id TEXT NOT NULL, department TEXT NOT NULL CHECK(department IN ('secretary','engineering','operations','lab','business')),
+    daily_limit INTEGER NOT NULL CHECK(daily_limit >= 0), PRIMARY KEY(owner_id,department)
+  ) STRICT;
+  INSERT INTO department_call_limits_next SELECT owner_id,department,daily_limit FROM department_call_limits;
+  DROP TABLE department_call_limits;
+  ALTER TABLE department_call_limits_next RENAME TO department_call_limits;
+  `,
 ];
 
 export class Storage {

@@ -703,7 +703,8 @@ function renderLedger() {
     const line = node('div', undefined, 'ledger-row');
     if (row.flag) line.dataset.flag = 'true';
     const link = node('a', row.title); link.href = '#/project/' + encodeURIComponent(row.project);
-    line.append(link, node('small', [row.commits == null ? '提交数读不到' : row.commits + ' 次提交', row.tickets + ' 张工单', row.calls + ' 次调用', '回报 · 没有记录'].join(' · ')));
+    const commits = row.counting ? '提交统计中' : row.commits == null ? '提交数读不到' : row.commits + ' 次提交' + (row.shared ? '（与 ' + row.shared + ' 个项目共用仓库）' : '');
+    line.append(link, node('small', [commits, row.tickets + ' 张工单', row.calls + ' 次调用', '回报 · 没有记录'].join(' · ')));
     if (row.flag) line.append(node('small', row.flag, 'ledger-flag'));
     rows.append(line);
   }

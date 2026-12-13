@@ -367,7 +367,10 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         // adapter), they still take part through a tool that does, rather than dropping out of every meeting.
         const own=resolve(kind);
         if(own) return own;
-        const standIn=(['codex','dsh'] as AgentKind[]).filter(k=>k!==kind).map(resolve).find(Boolean);
+        // A stand-in that looks out of quota would only fail the meeting's next call, so it goes last.
+        const order=(['codex','dsh'] as AgentKind[]).filter(k=>k!==kind)
+          .sort((a,b)=>Number(agents.looksUsable(b))-Number(agents.looksUsable(a)));
+        const standIn=order.map(resolve).find(Boolean);
         return standIn && {...standIn,standIn:kind};
       },
       invoke:designAdapter(claude),checkQuota,slots,wake:workTransitions.wake,

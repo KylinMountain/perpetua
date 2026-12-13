@@ -364,6 +364,16 @@ export class AgentRoster {
     return Promise.all(pending).then(() => {});
   }
 
+  /** A cheap, synchronous guess for choosing between tools: DSH has no quota API; a quota-metered tool
+   * looks usable only with a reading on record that is not exhausted. The real check stays checkQuota. */
+  looksUsable(kind: AgentKind): boolean {
+    if (kind === 'dsh') return true;
+    if (kind === 'codex' && this.now() < this.codexBlockedUntil) return false;
+    const reading = this.quotas.get(kind);
+    return Boolean(reading && !reading.blocked && reading.windows.length && reading.windows.every(window =>
+      Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < (kind === 'codex' ? codexQuotaCeiling : 100)));
+  }
+
   async checkQuota(kind: string, signal?: AbortSignal) {
     if (kind === 'dsh') return; // No provider quota API. The finite call budget still applies.
     if (kind !== 'codex' && kind !== 'claude') throw new Error('未知执行工具');

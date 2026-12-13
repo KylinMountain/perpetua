@@ -558,7 +558,10 @@ test('a launched product can be handed to 运营部, and the ledger shows effort
   assert.equal(f.governance.command(owner,{version:1,type:'RecordProjectDirective',projectId:'trading',commandId:'to-business',expectedVersion:version,
     payload:{kind:'handover',payload:{department:'business'}}}).verdict,'allow');
   assert.equal(f.db.prepare("SELECT department FROM project_department WHERE project_id='trading'").get().department,'business');
-  const ledger=await f.service.ledger();
+  const {ledgerSettled}=await import('../dist/core/business-ledger.js');
+  assert.equal(f.service.ledger().rows.find(r=>r.project==='alpha')?.counting ?? true,true,'counting never blocks the inbox');
+  await ledgerSettled();
+  const ledger=f.service.ledger();
   const alpha=ledger.rows.find(r=>r.project==='alpha');
   assert.equal(alpha.commits,21);
   assert.equal(alpha.flag,'本周投入很多，没有任何回报记录');
@@ -587,4 +590,29 @@ test('a person whose tool has no text path here still attends through a labelled
   const engineer=f.service.roster().people.find(p=>p.name==='陈墨');
   assert.deepEqual([engineer.kind,engineer.standIn],['codex','claude']);
   assert.equal(f.service.roster().people.find(p=>p.name==='林晓').standIn,null);
+});
+
+test('the ledger counts a shared repository once and includes readable detached worktrees',async t=>{
+  const {execFileSync}=await import('node:child_process');
+  const {ledgerSettled}=await import('../dist/core/business-ledger.js');
+  const f=await fixture(t,answer([]));
+  const repo=await mkdtemp(join(tmpdir(),'ledger-shared-'));
+  const tree=join(repo+'-tree');
+  t.after(()=>Promise.all([rm(repo,{recursive:true,force:true}),rm(tree,{recursive:true,force:true})]));
+  const env={...process.env,GIT_AUTHOR_NAME:'t',GIT_AUTHOR_EMAIL:'t@t',GIT_COMMITTER_NAME:'t',GIT_COMMITTER_EMAIL:'t@t'};
+  const git=(dir,...args)=>execFileSync('git',['-C',dir,...args],{env});
+  git(repo,'init','-q');
+  for(let i=0;i<3;i++) git(repo,'commit','-q','--allow-empty','-m','b'+i);
+  git(repo,'worktree','add','-q','--detach',tree);
+  for(let i=0;i<2;i++) git(tree,'commit','-q','--allow-empty','-m','d'+i);
+  for(const id of ['one','two'])
+    for(const cmd of [{type:'CreateProject',payload:{title:id,workspace:repo}},{type:'ActivateCharter',expectedVersion:1,payload:{purpose:'t',reportIntervalMs:60000}}])
+      f.governance.command(owner,{...cmd,projectId:id,commandId:id+cmd.type,version:1});
+  f.service.ledger();
+  await ledgerSettled();
+  const ledger=f.service.ledger();
+  const one=ledger.rows.find(r=>r.project==='one');
+  assert.equal(one.commits,5,'detached worktree commits count');
+  assert.equal(one.shared,1);
+  assert.equal(ledger.totals.commits,5,'a shared repository counts once');
 });

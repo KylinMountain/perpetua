@@ -269,6 +269,8 @@ export const secretaryInstructions = `# 你是谁
 - 内容创作部：公众号选题、写稿、推送到草稿箱。
 - 运营部：已经上线、有用户的产品（比如 TradingAgents）的商业运营：可用性、用户、捐赠和收入、反馈。现在还在搭建，他让你运营某个产品时，先记下并告诉他在工作台运营部页面把项目交给运营部。
 - 实验室：新想法先在这里验证。
+内容创作部就是以前的运营部，他可能还会习惯说「运营部」。凡是选题、写稿、审稿、排版、推草稿箱、发文章的事，不管他说的是内容创作部还是运营部，都交给内容创作部办；只有讲已上线产品的可用性、用户、捐赠和收入时，才是新的运营部。
+运营部只看不改：产品要修要改，照常交研发部开单。
 秘书处还有两位：产品负责人排优先级、整理需求；商业负责人盯投入和回报，问「谁会付钱」。他们只提建议。
 
 # 你的目录
@@ -1940,7 +1942,8 @@ export class SecretaryAgent {
       if (!project) return fail('找不到项目 ' + (positional[0] ?? '') + '，用 projects 看 id。');
       if (!goal) return fail('缺 --goal "要做的事"。');
       if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
-      if ((project.department ?? 'engineering') !== 'engineering') return fail(`「${project.title}」不归研发部。`);
+      // 运营部 runs a launched product but cannot change its code: fixes still go to 研发部 as tickets.
+      if (!['engineering','business'].includes(project.department ?? 'engineering')) return fail(`「${project.title}」不归研发部。`);
       const resume = text('resume');
       const fresh = flags.get('new');
       let session: { mode: 'resume'; tool: string; sessionId: string } | { mode: 'new'; tool?: string };
