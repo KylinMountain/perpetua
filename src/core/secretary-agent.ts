@@ -2547,7 +2547,9 @@ export class SecretaryAgent {
     }
     const explicit=localExplicitRequest.exec(words);
     if (explicit) return this.dispatchLocalWork(id,words,explicit[1]!.toLowerCase(),explicit[2] ?? '');
-    const query=ticketStatusRequest.exec(words);
+    // Only a complete, read-only question may bypass the model.
+    const query=ticketStatusRequest.exec(words) ??
+      /^(?:(?:现在|目前|当前)\s*)?([a-z]{2,5}-\d{5,})\s*(?:(?:现在|目前|当前)\s*)?(?:什么)?(?:状态|进度|进展)(?:如何|怎么样|呢|了)?[?？。！!]*$/i.exec(words);
     const cancel=ticketCancelRequest.exec(words);
     const idea=localIdeaRequest.exec(words);
     if (idea) {
@@ -3312,7 +3314,14 @@ export class SecretaryAgent {
         AND NOT EXISTS(SELECT 1 FROM secretary_turn_members r WHERE r.owner_id=m.owner_id AND r.message_id=m.id
           AND r.operation_id IN ('secretary-readonly:' || m.id,'secretary-live-readonly:' || m.id)) ${fence.sql}`;
       const rows=`SELECT m.rowid,m.id,m.text,m.origin,m.presented,m.created_at FROM secretary_messages m WHERE ${eligible}`;
-      const first=this.db.prepare(rows+' ORDER BY m.rowid LIMIT 1').get(...eligibility) as Waiting|undefined;
+      // Complete a persisted turn before changing queue order. Let a waiting report
+      // through after three newer owner replies, including after a daemon restart.
+      const first=this.db.prepare(rows+` ORDER BY CASE
+        WHEN EXISTS(SELECT 1 FROM secretary_turn_members r WHERE r.owner_id=m.owner_id AND r.message_id=m.id) THEN 0
+        WHEN m.origin='department' AND EXISTS(
+          SELECT 1 FROM secretary_messages newer WHERE newer.owner_id=m.owner_id AND newer.rowid>m.rowid
+            AND newer.origin='owner' AND newer.state='answered' AND newer.reply IS NOT NULL LIMIT 1 OFFSET 2) THEN 1
+        WHEN m.origin='owner' THEN 2 ELSE 3 END,m.rowid LIMIT 1`).get(...eligibility) as Waiting|undefined;
       if (!first) return false;
       const scope=this.messageScopeKey(first.id);
       const single='secretary-message:'+first.id, ranged=single+'..';
