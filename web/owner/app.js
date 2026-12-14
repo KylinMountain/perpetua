@@ -687,8 +687,10 @@ function renderBusiness() {
     const row = node('div', undefined, 'member-row');
     const link = node('a', project.title); link.href = '#/project/' + encodeURIComponent(project.id);
     const used = ledger?.rows.find(r => r.project === project.id);
+    const report = snapshot.inbox?.productOperations?.find(item => item.projectId === project.id);
     row.append(link, node('span', [project.state === 'active' ? '运营中' : '未启用',
-      used ? '近 7 天 ' + (used.commits ?? 0) + ' 次提交 · ' + used.calls + ' 次调用' : '近 7 天没有动静', '收入与用户 · 尚未接入'].join(' · '), 'muted'));
+      used ? '近 7 天 ' + (used.commits ?? 0) + ' 次提交 · ' + used.calls + ' 次调用' : '近 7 天没有动静', report?.snapshot ? '观测于 ' + new Date(report.snapshot.capturedAt).toLocaleString() : '运营数据 · 尚未接入'].join(' · '), 'muted'));
+    if (report?.snapshot) row.append(node('p', report.summary, 'muted'));
     return row;
   }), '还没有交给运营部的产品。');
   const others = projects().filter(project => project.state !== 'draft' && project.departmentStatus?.department !== 'business');

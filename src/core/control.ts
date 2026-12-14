@@ -251,6 +251,12 @@ export function controlServer(governance: Governance, config: {
         const decision = governance.command(config.ownerId, await body(request));
         return json(response, 200, decision);
       }
+      const productOps = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/product-operations\/snapshots$/.exec(url.pathname);
+      if (productOps && request.method === 'POST') {
+        const result = governance.recordProductOperations(config.ownerId, productOps[1], await body(request, 4096));
+        const status = result.status !== 'denied' ? 200 : result.reason === 'project_not_found' ? 404 : 409;
+        return json(response, status, result);
+      }
       const directiveRoute = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/directives$/.exec(url.pathname);
       if (directiveRoute && request.method === 'POST') {
         const { directive, ...data } = projectDirectiveRequest.parse(await body(request));
