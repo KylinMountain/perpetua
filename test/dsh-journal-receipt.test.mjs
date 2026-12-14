@@ -227,3 +227,19 @@ test('only the matching terminal NO_ADAPTER retires the old model context',async
   await f.write([start(),user(),end(12,3,{kind:'error',error:{code:'NO_ADAPTER'}})]);
   assert.deepEqual(await f.read(),{state:'idle',adapterUnavailable:true});
 });
+
+test('session limit requires a matched first step without output or tool events',async t=>{
+  const f=await fixture(t);
+  const step=(seq,type)=>({seq,type,data:{turn:3,step:1}});
+  const attempt=step(13,'assistant/attempt');
+  attempt.data.stream=[{chunk:{type:'usage',usage:{totalTokens:0}}},{chunk:{type:'finish',reason:{kind:'error'}}}];
+  const reason={kind:'error',error:{message:'sun API error (400): {"code":"session_turn_limit_exceeded"}'}};
+  const events=[start(),step(11,'step/start'),user(12),attempt,step(14,'step/end')];
+  await f.write([...events,end(15,3,reason)]);
+  assert.deepEqual(await f.read(),{state:'idle',turnLimit:true});
+  await f.write([...events,step(15,'tool/start'),end(16,3,reason)]);
+  assert.equal((await f.read()).turnLimit,undefined);
+  attempt.data.stream[0].chunk.usage.totalTokens=20;
+  await f.write([...events,end(15,3,reason)]);
+  assert.equal((await f.read()).turnLimit,undefined);
+});

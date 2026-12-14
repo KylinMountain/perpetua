@@ -1102,7 +1102,7 @@ export class WorkspaceRegistry {
   // A known rejection permanently disqualifies this context for automatic native resumption.
   // Keep the native ID and history to inspect, and mark it in the same transaction as the failed receipt.
   private retireRejectedDshContext(sessionRef:string,session:Row,receipt:SessionReceipt) {
-    if (session.backend!=='dsh' || receipt.outcome!=='failed' || !receipt.reason || !['image_unscreenable','no_adapter','dsh_preset_refused'].includes(receipt.reason)) return false;
+    if (session.backend!=='dsh' || receipt.outcome!=='failed' || !receipt.reason || !['image_unscreenable','no_adapter','dsh_preset_refused','dsh_turn_limit'].includes(receipt.reason)) return false;
     this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason=?,updated_at=? WHERE owner_id=? AND id=?")
       .run(receipt.reason,this.now(),this.ownerId,sessionRef);
     return true;

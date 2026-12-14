@@ -990,3 +990,17 @@ test('a resumed secretary includes only an eligible recent tail for the same ver
   assert.match(calls[2].prompt,/RELEVANT-SCOPED-TAIL/);
   assert.doesNotMatch(calls[2].prompt,/UNRELATED-SCOPED-TAIL/);
 });
+
+test('a confirmed DSH first-step turn limit starts one fresh secretary session',async t=>{
+  const context=await setup(t),{secretary,calls}=context;
+  context.setAgent({kind:'dsh',bin:'fixture'});
+  secretary.say('Earlier message','earlier');await secretary.answerNext();
+  context.setObserve(async()=>({state:'idle',turnLimit:true}));
+  context.setResponder(async(input,call)=>{
+    if (!call.sessionId) return {text:'Recovered',sessionId:call.nativeSessionId};
+    input.turn.onDshTurn({afterSeq:10,promptDigest:'a'.repeat(64)});
+  });
+  secretary.say('Continue','next');await secretary.answerNext();
+  assert.equal(secretary.messages(30,'next')[0].reply,'Recovered');
+  assert.equal(calls.length,3);assert.equal(calls[2].sessionId,null);
+});

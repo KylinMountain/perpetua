@@ -13,8 +13,8 @@ const maxDecodedBytes = 64 * 1024 * 1024;
 type Message = { role?: string; source?: { kind?: string; form?: unknown; summary?: unknown }; content?: Array<{ type?: string; text?: string }> };
 type Frame = {
   seq: number; type: string; id?: string; version?: number;
-  data?: Message & { turn?: number; message?: Message; reason?: unknown;
-    stream?: Array<{ chunk?: { reason?: unknown } }> };
+  data?: Message & { step?: number; turn?: number; message?: Message; reason?: unknown;
+    stream?: Array<{ chunk?: { type?: string; usage?: {totalTokens?: number}; reason?: unknown } }> };
 };
 
 /** Find one standard Zstandard frame (RFC 8878 §3.1); libzstd still validates/decodes it.
@@ -85,6 +85,21 @@ function typedImageFailure(reason: unknown): boolean {
   return imageRejection(reason) || [fields.error, fields.failure].some(imageRejection);
 }
 
+function refusedBeforeWork(events: Frame[], error: unknown): boolean {
+  const message = (error as {message?: unknown})?.message;
+  const prefix = 'sun API error (400): ';
+  if (typeof message !== 'string' || !message.startsWith(prefix)) return false;
+  try {
+    if (JSON.parse(message.slice(prefix.length))?.code !== 'session_turn_limit_exceeded') return false;
+  } catch { return false; }
+  const steps = events.filter(e => e.type !== 'user/message' && e.type !== 'agent/inbox/spliced');
+  if (steps.map(e => e.type).join(',') !== 'step/start,assistant/attempt,step/end' ||
+      steps.some(e => e.data?.step !== 1 || e.data.turn !== steps[0]?.data?.turn)) return false;
+  const stream = steps[1]?.data?.stream;
+  return stream?.length === 2 && stream[0]?.chunk?.type === 'usage' && stream[0].chunk.usage?.totalTokens === 0
+    && stream[1]?.chunk?.type === 'finish' && reasonFields(stream[1].chunk.reason).kind === 'error';
+}
+
 type LiveJournalActivity = { readonly minimumSeq: number };
 
 function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnCheckpoint,
@@ -93,6 +108,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
   if (header?.type !== 'session' || header.version !== 4 || header.id !== id) return;
   let turn: number | undefined, users = 0, ours = false, answer: Message | undefined, finals: string[] = [];
   let lastAttemptImageRejected = false, priorSeq = -1, expected = checkpoint.afterSeq + 1;
+  let current: Frame[] = [];
   let activity = false, ambiguousActivity = false;
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq <= priorSeq) return;
@@ -100,6 +116,8 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
     if (event.seq <= checkpoint.afterSeq) continue;
     if (event.seq !== expected++) return; // A missing frame could hide another user message.
     const data = event.data;
+    if (event.type === 'turn/start') current = [];
+    else if (event.type !== 'turn/end') current.push(event);
     if (event.type === 'turn/start') {
       if (ours) return; // Matching admission without that turn's end is never an outcome.
       turn = Number.isSafeInteger(data?.turn) ? data!.turn : undefined;
@@ -143,6 +161,8 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
           return text?.trim() && plain(text) !== plain(content(answer!, 'reasoning'))
             && answer!.content?.at(-1)?.type === 'text' ? { state: 'completed', text: withoutProviderStamp(text) } : { state: 'idle', completedWithoutDeliverable: true };
         }
+        if (reason.kind === 'error' && !ambiguousActivity && !answer && refusedBeforeWork(current, reason.error))
+          return { state:'idle', turnLimit:true };
         if (dshAdapterUnavailable(data.reason)) return { state:'idle',adapterUnavailable:true };
         if (dshTerminalRateLimit(data.reason)) return { state:'failed',reason:'rate_limited' };
         if (typedImageFailure(data.reason) || (!reason.error && !reason.failure && lastAttemptImageRejected))

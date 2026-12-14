@@ -202,6 +202,7 @@ const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does 
 export const nativeSessionUnusable = (message: string) => missingSession.test(message);
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
 class SessionReconciliationPending extends Error { constructor() { super('秘书正在核对上一轮，会自动重试'); } }
+class DshTurnLimit extends Error { readonly processExited=true; }
 class SecretaryReplyLost extends Error {}
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
 const departments: Record<string, string> = { engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
@@ -981,6 +982,7 @@ export class SecretaryAgent {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
       if (receipt.outcome!=='completed') {
+        if (receipt.reason==='dsh_turn_limit') throw new DshTurnLimit();
         if (receipt.reason==='dsh_preset_refused') throw new DshPresetRefusal();
         if (receipt.reason==='no_adapter') throw new DshAdapterUnavailable();
         if (receipt.reason==='image_unscreenable') throw new DshImageInputRejected();
@@ -1113,6 +1115,10 @@ export class SecretaryAgent {
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
           sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted,onDshTurn,onDshAccepted}});
+        if (!output && live?.prepared && session.nativeSessionId) {
+          const observed=await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId,live.prepared).catch(()=>undefined);
+          if (observed?.state==='idle' && observed.turnLimit) throw new DshTurnLimit();
+        }
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
@@ -1145,7 +1151,7 @@ export class SecretaryAgent {
         reason:'secretary_mailbox_never_armed',checkpoint:{inputRef}});
       else if (!locked && !launched && !signal?.aborted) abandon(error);
       else registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
-        reason:locked?'native_session_busy':error instanceof DshPresetRefusal?'dsh_preset_refused':
+        reason:locked?'native_session_busy':error instanceof DshTurnLimit?'dsh_turn_limit':error instanceof DshPresetRefusal?'dsh_preset_refused':
           error instanceof DshAdapterUnavailable?'no_adapter':(error instanceof DshImageInputRejected||error instanceof DshRateLimited)?error.code
           :String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // The registry retires a known image-poisoned context atomically with its failure receipt.
@@ -1170,7 +1176,7 @@ export class SecretaryAgent {
       catch (error) {
         // The failed turn has already retired a session that can no longer be resumed; answer him from a fresh one
         // now instead of making him send the message again.
-        if (signal?.aborted || !(error instanceof DshPresetRefusal)) throw error;
+        if (signal?.aborted || !(error instanceof DshPresetRefusal || error instanceof DshTurnLimit)) throw error;
         return this.trackedAgentTurn(agent,prompt,'secretary-preset:'+presentationDigest(operationId),armMailbox,signal);
       }
     }

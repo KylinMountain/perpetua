@@ -55,7 +55,7 @@ export class DshRateLimited extends Error {
   constructor() { super('DSH ended this turn due to provider rate limiting.'); this.name='DshRateLimited'; }
 }
 
-export type DshTurnObservation = { state: 'running' } | { state: 'idle'; completedWithoutDeliverable?: true; adapterUnavailable?: true } | { state: 'completed'; text: string }
+export type DshTurnObservation = { state: 'running' } | { state: 'idle'; turnLimit?: true; completedWithoutDeliverable?: true; adapterUnavailable?: true } | { state: 'completed'; text: string }
   | { state: 'failed'; reason: DshTerminalFailure };
 
 export class DshImageInputRejected extends Error {
