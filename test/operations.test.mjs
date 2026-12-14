@@ -2428,7 +2428,7 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(run.operations.reviseDraft({draftId}),true,'he can ask for another round after reading it');
 });
 
-test('an invalid WeChat update is held across revisions without retrying the stale target', async t => {
+test('a fresh approval rechecks a previously invalid target and saves the replacement receipt', async t => {
   const published = [];
   let upload = { mediaId: 'box-1', images: 2 };
   const writerPrompts = [];
@@ -2439,6 +2439,7 @@ test('an invalid WeChat update is held across revisions without retrying the sta
     await writeFile(join(directory, 'final.wx.html'), '<p>第 ' + writeCalls + ' 版正文</p>');
     return '{"title":"第 ' + writeCalls + ' 版标题"}';
   }, runPublish: async (host, directory, article) => { published.push({host,article});
+    if (published.length===3) return {mediaId:'box-2',images:1};
     if (article.updateMediaId) throw new Error('公众号接口 draft/update 返回 40007：invalid media_id');
     return upload; } });
   run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
@@ -2466,15 +2467,17 @@ test('an invalid WeChat update is held across revisions without retrying the sta
   const publish=async()=>{
     assert.equal(run.choose(run.kernel.departmentReports('owner',0).at(-1).reportId,'publish').verdict,'allow');
     assert.equal(await run.operations.publishApproved(),true);
-    assert.equal(box().state,'held');
-    assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/40007/);
-    assert.equal(box().mediaId,'box-1');
-    assert.equal(published.length,2);
   };
   await publish();
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/40007/);
+  assert.equal(box().mediaId,'box-1');
+  assert.equal(published.length,2);
   assert.equal(run.operations.reviseDraft({draftId,note:'调整标题'}),true);
   await run.operations.writeChosenDrafts();
   await publish();
+  assert.equal(published[2].article.updateMediaId,'box-1');
+  assert.equal(box().mediaId,'box-2');
+  assert.equal(box().state,'published');
 });
 
 test('a draft already in the draft box can be revised, and the next push replaces that draft', async t => {

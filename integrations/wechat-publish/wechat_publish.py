@@ -160,6 +160,19 @@ def publish(directory):
         raise PublishError('发布主机上的公众号与已有草稿不一致，未上传。')
     access = token(account_id, secret)
 
+    if replace:
+        # Only this lookup isolates the original draft ID from the cover and body media.
+        try:
+            existing = call('draft/get?access_token=' + access, {'media_id': replace})
+        except PublishError as error:
+            if error.code != 40007:
+                raise
+            replace = None
+        else:
+            items = existing.get('news_item')
+            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                raise PublishError('未能确认原草稿状态，未上传。')
+
     uploaded = {}
     for source in local:
         data = read(directory, source)
@@ -187,7 +200,7 @@ def publish(directory):
         'only_fans_can_comment': 0,
     }
     if replace:
-        # An update is authorized for this target only; a missing media id never authorizes a new entry.
+        # Never turn an update failure or an ambiguous receipt into a second write.
         result = write_draft('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': draft})
         if result.get('errcode') != 0:
             raise DraftOutcomeUnknown('公众号未返回可核验的草稿更新回执。')

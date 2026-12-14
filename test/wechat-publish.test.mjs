@@ -120,6 +120,7 @@ test('the publish script uploads images and the cover, then adds one draft with 
 test('a rewritten article updates the draft it came from instead of adding a second one', async t => {
   const calls = [];
   let updateError = null;
+  let lookup = {news_item:[{title:'prior'}]};
   let lostUpdateReceipt = false;
   const server = createServer(async (request, response) => {
     const chunks = [];
@@ -134,6 +135,7 @@ test('a rewritten article updates the draft it came from instead of adding a sec
       '/stable_token': { access_token: 'token-1', expires_in: 7200 },
       '/media/uploadimg': { url: 'https://mmbiz.qpic.cn/uploaded-' + calls.length + '.png' },
       '/material/add_material': { media_id: 'thumb-1', url: 'https://mmbiz.qpic.cn/thumb.png' },
+      '/draft/get': lookup,
       '/draft/update': { errcode: 0, errmsg: 'ok' },
       '/draft/add': { media_id: 'draft-2' },
     }[path] ?? { errcode: 40001, errmsg: 'unknown' };
@@ -158,7 +160,7 @@ test('a rewritten article updates the draft it came from instead of adding a sec
 
   const updated = await run();
   assert.deepEqual(JSON.parse(updated.stdout), { mediaId: 'draft-1', accountId: 'app-1', images: 1, updated: true });
-  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update']);
+  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/draft/get', '/media/uploadimg', '/material/add_material', '/draft/update']);
   const body = JSON.parse(calls.at(-1).body);
   assert.deepEqual([body.media_id, body.index], ['draft-1', 0]);
   assert.equal(body.articles.title, '改过的标题');
@@ -176,7 +178,7 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   const missing = await run();
   assert.equal(missing.code, 1);
   assert.equal(JSON.parse(missing.stdout).outcome, 'not_written');
-  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update']);
+  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/draft/get', '/media/uploadimg', '/material/add_material', '/draft/update']);
 
   calls.length = 0;
   lostUpdateReceipt = true;
@@ -186,6 +188,17 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   assert.equal(calls.at(-1).path, '/draft/update');
   assert.ok(!calls.some(call => call.path === '/draft/add'));
 
+  lookup={errcode:40007,errmsg:'invalid media_id'};
+  calls.length=0;
+  const replacement=await run();
+  assert.equal(JSON.parse(replacement.stdout).mediaId,'draft-2');
+  assert.deepEqual(JSON.parse(calls[1].body),{media_id:'draft-1'});
+  assert.deepEqual(calls.map(c=>c.path),['/stable_token','/draft/get','/media/uploadimg','/material/add_material','/draft/add']);
+  for(const uncertain of [{errcode:40001},{},{news_item:[]}]){
+    lookup=uncertain; calls.length=0;
+    assert.equal((await run()).code,1);
+    assert.deepEqual(calls.map(c=>c.path),['/stable_token','/draft/get']);
+  }
   await writeFile(join(home, '.perpetua', 'wechat.env'), 'WECHAT_APP_ID=app-2\nWECHAT_APP_SECRET=fixture\n');
   calls.length = 0;
   const wrongAccount = await run();
