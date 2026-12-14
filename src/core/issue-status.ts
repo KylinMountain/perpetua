@@ -27,9 +27,9 @@ export function engineeringIssueStatus(state: string, waitReason?: string | null
   return issueView(engineeringStatus[state] ?? 'in_progress', observingDsh ?? engineeringNotes[state]);
 }
 
-// 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
+// 内容创作部: one 公众号 draft, from its job, its upload decision and any cancellation.
 export type DraftFacts = { draftState: string | null; draftDetail?: string | null; stage?: string | null; jobState?: string | null;
-  jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
+  jobReason?: string | null; revision?: number | null; sourceRewrite?: boolean; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
   /** article_links has the public article: it went out, which is Done (docs/29-tickets.md §8). */
   publicArticle?: boolean;
   ownerConfirmedPublication?: boolean;
@@ -50,22 +50,25 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   // In the 草稿箱 it still waits for him to send it out; it is not published, so it can still be rewritten.
   if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发（要改就说）');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
-  const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
+  const rewriting = facts.sourceRewrite || jobReason === 'owner_source_rewrite';
+  const revising = !rewriting && ((facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization');
+  const writerStep = rewriting ? '重写' : revising ? '改稿' : '写稿';
+  const writerDone = rewriting ? '重写好了，等你看稿' : revising ? '改好了，等你看稿' : '写好了，等你看稿';
   if (jobReason==='editorial_pilot_retired') return issueView('blocked','旧试点已停用，保留原稿');
   if (jobState==='blocked' && jobReason==='rate_limited')
     return issueView('blocked',stage==='review'?'DSH 限流，审稿已结束':'DSH 限流，本轮未确认成稿');
   if (stage === 'write' && jobReason === 'writer_recovery_queued') return issueView('todo', '未交稿，已安排一次恢复');
   if (stage === 'write' && jobState === 'blocked' && jobReason === 'revision_unchanged')
-    return issueView('blocked', '改稿没有改出新版，现稿保留；可在原稿单重试');
+    return issueView('blocked', rewriting ? '重写交回了相同正文，原稿保留；可再发起重写' : '改稿没有改出新版，现稿保留；可在原稿单重试');
   if (stage === 'write' && jobState === 'blocked' && jobReason === 'writer_ended_without_verified_package')
     return issueView('blocked', '写稿已结束，未交付完整稿件；保留已有文件，可在原稿单重试');
   if (jobReason === 'writer_handoff')
-    return issueView('in_review', revising ? '改好了，等你看稿' : '写好了，等你看稿');
+    return issueView('in_review', writerDone);
   if (facts.turnRunning) return {
-    ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
+    ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : writerStep) + ' · DSH 还在跑'),
     turnRunning: true,
   };
-  if (facts.checkingDsh) return issueView('blocked', '运营部仍在核对 DSH 会话是否已停');
+  if (facts.checkingDsh) return issueView('blocked', '内容创作部仍在核对 DSH 会话是否已停');
   if (facts.dshEnded) return issueView('blocked', 'DSH 已结束，结果待确认');
   if (jobState==='running' && facts.nativePhase==='launch_committed') return issueView('todo','已登记启动，等执行器确认');
   if (jobState==='running' && facts.nativePhase==='unknown') return issueView('blocked','执行情况不明，待核对原尝试');
@@ -78,22 +81,22 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
       if (jobReason === 'revision_finalization') return issueView('todo', '等交回改稿');
       if (jobReason === '尚未配置本机可用的独立审稿 agent') return issueView('todo', '等可用审稿工具');
       if (jobReason === '本机暂时找不到已选择的写稿 agent') return issueView('todo', '等可用写稿工具');
-      const step = revising ? '改稿' : stage === 'review' ? '审稿' : '写稿';
+      const step = stage === 'review' && !revising ? '审稿' : writerStep;
       if (jobReason === 'daily_call_limit' || jobReason === 'provider_quota') return issueView('todo', `${step} · 等额度`);
       return issueView('todo', '等' + step);
     }
     if (stage === 'review' && !revising) return issueView('in_progress', '审稿');
     if (stage === 'review') return issueView('in_progress', '改稿');
     // A write that has not started yet is a chosen topic waiting for its writer.
-    const started = jobState === 'running' || draftState === 'writing' || draftState === 'written' || revising
+    const started = jobState === 'running' || draftState === 'writing' || draftState === 'written' || revising || rewriting
       || (draftState === 'failed' && facts.draftDetail !== 'pending');
     if (!started) return issueView('todo', '等写稿');
-    return issueView('in_progress', revising ? '改稿' : '写稿');
+    return issueView('in_progress', writerStep);
   }
   if (publication === 'failed') return issueView('blocked', publicationDetail === 'upload_outcome_unknown'
     ? '草稿箱上传结果待核对，不会重推' : '上传失败');
   if (jobReason === 'owner_draft_ready' && (!publication || publication === 'waiting'))
-    return issueView('in_review', revising ? '改好了，等你看稿' : '写好了，等你看稿');
+    return issueView('in_review', writerDone);
   if (publication === 'waiting') return issueView('in_review', revising ? '改完了，等你定' : '审完了，等你定');
   if (publication === 'held' && publicationDetail === 'upload_reconciled_not_applied') return issueView('in_review', '已核对未写入，未安排重推');
   if (publication === 'held') return publicationDetail === ownerHoldDetail ? issueView('backlog', '先放着')

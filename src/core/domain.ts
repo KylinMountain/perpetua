@@ -52,7 +52,8 @@ const metricReading = z.discriminatedUnion('quality', [
 ]);
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
-export const department = z.enum(['engineering', 'operations', 'lab']);
+// operations is 内容创作部 (the 公众号 pipeline); business is 运营部, which runs launched products.
+export const department = z.enum(['engineering', 'operations', 'lab', 'business']);
 const localMinute = nat.max(1439);
 const reportDecision = z.strictObject({
   // Usually 2 to 4; a list the Owner should see whole (every topic candidate) may have up to 12.

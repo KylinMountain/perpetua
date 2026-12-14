@@ -42,5 +42,9 @@ test('the secretary page shows the stored name without renaming the role or rout
   await connect();
   await page.getByRole('heading', { name: '阿宁', exact: true }).waitFor();
   assert.equal(await page.locator('.sidebar a[href="#/secretary"]').getAttribute('aria-current'), 'page');
+  assert.equal(delivery.team.setRoleDefault({ role: 'secretary', employeeId: null, enabled: false }), true);
+  await page.reload();
+  await connect();
+  await page.locator('#page-title').filter({ hasText: /^秘书$/ }).waitFor();
   assert.deepEqual(errors, []);
 });

@@ -85,7 +85,9 @@ export function recordDepartmentReport(db: DatabaseSync, scope: ProjectScope, re
     return { status: 'denied' as const, reason: 'project_not_found' };
   }
   const assignment = projectDepartment(db, scope);
-  if (assignment?.stoppedAt != null || (assignment?.department && assignment.department !== department)) {
+  // 运营部 runs a product but 研发部 fixes it, so engineering may report on a business project.
+  const accepted = assignment?.department === department || (assignment?.department === 'business' && department === 'engineering');
+  if (assignment?.stoppedAt != null || (assignment?.department && !accepted)) {
     return { status: 'denied' as const, reason: assignment.stoppedAt != null ? 'project_stopped' : 'department_mismatch' };
   }
   if (createdAt > now || (report.decision && report.decision.expiresAt <= createdAt)) {
@@ -139,7 +141,7 @@ export function topicRounds(db: DatabaseSync, ownerId: string, now: number, limi
     ORDER BY r.sequence DESC LIMIT ?`).all(ownerId, limit) as unknown as (ReportRow & { chosen_option: string | null })[])
     .map(row => {
       const view = reportView(row, now);
-      // Candidates not chosen yet are 运营部 Backlog; a chosen topic's status is its draft's.
+      // Candidates not chosen yet are 内容创作部 Backlog; a chosen topic's status is its draft's.
       return { ...view, chosenOptionId: row.chosen_option ?? null,
         ...(view.state === 'open' ? issueView('backlog', '选题候选，待你选') : view.state === 'expired' ? issueView('cancelled', '过期没选') : {}) };
     });

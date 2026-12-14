@@ -69,14 +69,14 @@ test('team controls preserve seven identities, apply version checks, and withdra
   const { delivery,request } = await setup(t);
   assert.equal((await request('/employees',undefined,false)).status,401);
   const roster = await request('/employees');
-  assert.equal(roster.body.employees.length,7); assert.equal(roster.body.teams.length,3);
+  assert.equal(roster.body.employees.length,10); assert.equal(roster.body.teams.length,4);
   const engineer = roster.body.employees.find(row => row.role === 'engineer');
   const suspended = await request('/employees/status',{employeeId:engineer.id,status:'suspended',expectedVersion:engineer.version});
   assert.equal(suspended.status,200);
   assert.equal((await request('/employees/status',{employeeId:engineer.id,status:'active',expectedVersion:engineer.version})).status,409);
   assert.equal(delivery.team.resolveRecipient({role:'engineer'}).status,'denied');
   delivery.team.initializeDefaults();
-  assert.equal((await request('/employees')).body.employees.length,7,'initialization does not replace a suspended employee');
+  assert.equal((await request('/employees')).body.employees.length,10,'initialization does not replace a suspended employee');
   const record = {employeeId:engineer.id,memoryId:'remember-check',projectId:'engineering',text:'Check nested tables.',
     sourceRef:'owner-note',sourceDigest:'a'.repeat(64),validUntil:Date.now()+60_000};
   assert.equal((await request('/employees/memory',record)).status,200);

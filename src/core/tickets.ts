@@ -103,7 +103,7 @@ export class TicketIndex {
     return this.db.prepare('UPDATE tickets SET keep_open_generation=generation WHERE owner_id=? AND key=?').run(this.owner, key).changes > 0;
   }
 
-  /** 运营部 drafts and 实验室 explorations keep their own flows; each gets a key in the order it was started
+  /** 内容创作部 drafts and 实验室 explorations keep their own flows; each gets a key in the order it was started
    * (docs/29-tickets.md §8). Call inside a transaction; returns how many were keyed. */
   indexDepartmentRecords() {
     const records = this.db.prepare(`SELECT 'draft' AS kind,d.directive_id AS id,d.project_id,coalesce(j.title,d.option_id) AS title,d.started_at AS at,'operations' AS department

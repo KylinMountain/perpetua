@@ -172,16 +172,16 @@ test('asking for topics starts a quiet 运营 project and leaves a request the d
   secretary.say('有什么题可写，我打算写一篇公众号');
   replies.push(async tool => {
     for (const args of [['topics', 'alpha'], ['topics', 'gamma', '--day', '2026-12-03'], ['topics', 'gamma']]) outputs.push(await tool(...args));
-    return '交给运营部出题了，出完给你看全部候选。';
+    return '交给内容创作部出题了，出完给你看全部候选。';
   });
   await secretary.answerNext();
   assert.deepEqual(outputs.map(item => item.code), [1, 1, 0]);
-  assert.match(outputs[0].out, /不归运营部/);
+  assert.match(outputs[0].out, /不归内容创作部/);
   assert.match(outputs[1].out, /只读取过去 24 小时/);
   assert.match(outputs[2].out, /列出所有候选并标出推荐/);
   assert.deepEqual(requests, [['gamma', undefined]], 'the request is durable, so the reply can be immediate');
   assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is started first');
-  assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给运营部出选题：GAMMA', 'done']]);
+  assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给内容创作部出选题：GAMMA', 'done']]);
 });
 
 test('topics --today tells the Owner how to request the rolling window', async t => {
@@ -514,7 +514,7 @@ test('a spoken writing brief does not require a link or a new topic round', asyn
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
 });
 
-test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {
+test('the secretary sees 内容创作部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {
   const drafts = [
     { projectId: 'gamma', directiveId: 'draft-review', detail: '《读书笔记》', status: 'in_review', statusLabel: 'In Review', statusNote: '审完了，等你定' },
     { projectId: 'gamma', directiveId: 'draft-upload', detail: '《周报》', status: 'blocked', statusLabel: 'Blocked', statusNote: '上传失败' },
@@ -535,7 +535,7 @@ test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven 
   const ideas = await context('ideas.md');
   assert.match(ideas, /"statusLabel":"In Review"/); assert.match(ideas, /"statusLabel":"Backlog"/);
   const instructions = await readFile(join(workspace, 'AGENTS.md'), 'utf8');
-  assert.match(instructions, /实验室想法和运营部稿子用同样的状态/);
+  assert.match(instructions, /实验室想法和内容创作部稿子用同样的状态/);
   assert.doesNotMatch(instructions, /idea-review/);
   assert.equal(await secretary.speakNext(), true);
   const spoken = secretary.messages().at(-1).text;
@@ -549,7 +549,7 @@ test('a stuck draft is picked back up from what was already written', async t =>
     writerExitWithoutPackage: () => false, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
     retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
     draftTurnsStopped: async draftId => { asked.push(draftId); return draftId === 'draft-2' ? { stopped: true }
-      : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完运营部会接着走。' : undefined }; } };
+      : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完内容创作部会接着走。' : undefined }; } };
   const { secretary, replies } = await setup(t, { operations });
   const outputs = [];
   secretary.say('那篇卡住的接着走吧');
@@ -566,7 +566,7 @@ test('a stuck draft is picked back up from what was already written', async t =>
   assert.deepEqual(retried.map(item => item.slice(0, 2)), [['draft-1', false], ['gone', false], ['draft-2', true], ['draft-3', true]],
     'the department checks for itself whether the last writer turn stopped; the 老板 is not asked');
   assert.deepEqual(asked, ['draft-1', 'gone', 'draft-2'], 'his own word that it stopped needs no check');
-  assert.match(retried[2][2], /运营部核对了上一轮/);
+  assert.match(retried[2][2], /内容创作部核对了上一轮/);
 });
 
 test('the Owner asks for a revision in his own words and the writer gets them', async t => {
@@ -905,7 +905,7 @@ test('urgent notifications bypass a waiting brief and keep their place across re
   assert.equal(await secretary.notifyNext(), false, 'a brief waits for its paragraph');
   report('alpha', { kind: 'risk', urgency: 'now', summary: '发布主机连不上了。' });
   assert.equal(await secretary.notifyNext(), true);
-  assert.deepEqual(notices, [['运营部有急事', '发布主机连不上了。']]);
+  assert.deepEqual(notices, [['内容创作部有急事', '发布主机连不上了。']]);
   const restarted = new SecretaryAgent(storage.db, kernel, 'owner', {
     now: () => clock.value, workspace, agent: () => ({ kind: 'dsh', bin: '/bin/dsh' }),
     notify: async (title, body) => { notices.push([title, body]); },
@@ -918,7 +918,7 @@ test('urgent notifications bypass a waiting brief and keep their place across re
   assert.match(prompts[0], /全部 2 条汇报/);
   assert.match(prompts[0], /先一句话说一共几件.*一件不漏/);
   assert.match(prompts[0], /你不替他决定/);
-  assert.match(prompts[0], /\[运营部·GAMMA\] 《DSH》写好了，要推送吗？（等他定，汇报 r-\d+：publish=推送，代价 无，部门推荐；hold=先不发，代价 无）/);
+  assert.match(prompts[0], /\[内容创作部·GAMMA\] 《DSH》写好了，要推送吗？（等他定，汇报 r-\d+：publish=推送，代价 无，部门推荐；hold=先不发，代价 无）/);
   const said = secretary.messages().at(-1);
   assert.deepEqual([said.origin, said.text], ['event', '早报：2 条汇报'],
     'the brief is said in the conversation, where he can answer it');
@@ -1035,7 +1035,7 @@ for (const kind of ['decision', 'stalled', 'result']) {
       now: () => clock.value, workspace, agent: () => undefined, notify,
     });
     assert.equal(await restarted.notifyNext(), true);
-    assert.deepEqual(accepted, [[kind === 'result' ? '运营部有急事' : '运营部需要你定一件事', '新的进展。']]);
+    assert.deepEqual(accepted, [[kind === 'result' ? '内容创作部有急事' : '内容创作部需要你定一件事', '新的进展。']]);
     const delivered = restarted.notificationDeliveries()[0];
     assert.deepEqual([delivered.state, delivered.attempts, delivered.suppressionReason, delivered.acceptedAt],
       ['accepted', 2, null, clock.value]);
@@ -1063,7 +1063,7 @@ test('an urgent notification can be accepted while the secretary model is still 
   await started;
   report('alpha', { kind: 'risk', urgency: 'now', summary: '主机断线。' });
   assert.equal(await secretary.notifyNext(), true);
-  assert.deepEqual(notices, [['运营部有急事', '主机断线。']]);
+  assert.deepEqual(notices, [['内容创作部有急事', '主机断线。']]);
   assert.equal(await secretary.notifyNext(), false, 'the brief itself still waits for the model');
   release();
   assert.equal(await writing, true);
@@ -1109,6 +1109,26 @@ test('disabled notifications are explicitly suppressed without invoking a succes
   enabled = true;
   assert.equal(await secretary.notifyNext(), false, 'enabling notifications does not replay explicitly suppressed history');
   assert.equal(calls, 0);
+});
+
+test('draft instructions and negative findings stay visible without a success claim',async t=>{
+  const {secretary,replies}=await setup(t);
+  for (const text of ['我没在公众号草稿箱里看到，暂时无法确认。','请在公众号草稿箱里核对封面。','已确认没有上传到公众号草稿箱。']) {
+    const id=secretary.say('核对一下草稿');
+    replies.push(text);
+    await secretary.answerNext();
+    assert.equal(secretary.messages(1,id)[0].reply,text);
+  }
+});
+
+test('unsupported collective WeChat upload claims are replaced with a receipt check',async t=>{
+  const {secretary,replies}=await setup(t);
+  for (const claim of ['第一篇未上传但第二篇已推入公众号草稿箱。','两篇均已推入公众号草稿箱。','两篇都已推到公众号草稿箱，当前状态已确认。','两篇都已经排版并推到公众号草稿箱。','两篇都已经在公众号草稿箱了。']) {
+    const id=secretary.say('我在后台没看到，确认一下');
+    replies.push(claim);
+    await secretary.answerNext();
+    assert.match(secretary.messages(1,id)[0].reply,/无法逐篇确认/);
+  }
 });
 
 test('the secretary is reached over the control API', async t => {
@@ -1164,7 +1184,7 @@ test('quiet hours the Owner asks for are really set, and nothing pops up during 
   clock.value = at('2026-12-02T12:00:00Z'); // 20:00 in Shanghai
   report('alpha', { kind: 'risk', urgency: 'now', summary: '发布主机连不上了。' });
   assert.equal(await secretary.notifyNext(), true);
-  assert.deepEqual(notices, [['运营部有急事', '发布主机连不上了。']]);
+  assert.deepEqual(notices, [['内容创作部有急事', '发布主机连不上了。']]);
   storage.db.prepare("INSERT INTO secretary_feed(owner_id,kind,created_at,body) VALUES ('owner','immediate',?,'[]')").run(clock.value);
   clock.value = at('2026-12-02T15:00:00Z'); // 23:00 in Shanghai
   storage.db.prepare("INSERT INTO secretary_feed(owner_id,kind,created_at,body) VALUES ('owner','immediate',?,?)")
@@ -1187,13 +1207,13 @@ test('a decision that needs the Owner now is put to him in conversation, and his
   assert.equal(await secretary.speakNext(), true);
   assert.equal(await secretary.speakNext(), false, 'each report is raised once');
   assert.equal(secretary.messages().filter(item => item.origin === 'department').length, 1, 'waiting reports are raised together');
-  assert.match(secretary.messages().at(-1).text, /\n运营部·BETA（beta）：发布主机连不上了。$/);
-  replies.push('运营部问 DSH 那篇推不推送，部门推荐推送。推吗？');
+  assert.match(secretary.messages().at(-1).text, /\n内容创作部·BETA（beta）：发布主机连不上了。$/);
+  replies.push('内容创作部问 DSH 那篇推不推送，部门推荐推送。推吗？');
   assert.equal(await secretary.answerNext(), true);
-  assert.match(prompts[0], new RegExp('\\[部门汇报\\] 运营部·ALPHA（alpha）：《DSH》写好了，要推送吗？（等他定，汇报 ' + reportId + '：publish=推送'));
+  assert.match(prompts[0], new RegExp('\\[部门汇报\\] 内容创作部·ALPHA（alpha）：《DSH》写好了，要推送吗？（等他定，汇报 ' + reportId + '：publish=推送'));
   const asked = secretary.messages().at(-1);
   assert.equal(asked.origin, 'department');
-  assert.match(asked.reply, /^运营部问 DSH 那篇推不推送，部门推荐推送。推吗？/);
+  assert.match(asked.reply, /^内容创作部问 DSH 那篇推不推送，部门推荐推送。推吗？/);
   assert.equal(asked.presented[0].subjectId, reportId, 'the displayed question persists its exact source');
 
   // The same session carries on: his short answer is understood from the question before it.
@@ -1205,6 +1225,14 @@ test('a decision that needs the Owner now is put to him in conversation, and his
   assert.equal(await secretary.answerNext(), true);
   assert.equal(new Set(storage.db.prepare('SELECT session_id FROM secretary_sessions').all().map(row => row.session_id)).size, 1);
   assert.deepEqual(kernel.projectDirectives('owner', 'alpha').map(item => [item.kind, item.payload.optionId]), [['choose', 'publish']]);
+});
+
+test('a DSH session recorded under another agent preset counts as no longer resumable', async () => {
+  const { nativeSessionUnusable } = await import('../dist/core/secretary-agent.js');
+  assert.equal(nativeSessionUnusable('Command failed: dsh --json --session-id session-a\ndsh: session "session-a" runs under agent preset "ptc", which the one-shot runner does not compose'), true);
+  assert.equal(nativeSessionUnusable('dsh: session "session-a" not found'), true);
+  assert.equal(nativeSessionUnusable('rate limited, retry later'), false);
+  assert.equal(nativeSessionUnusable('agent preset "ptc" selected'), false);
 });
 
 test('while the Owner has the secretary session open elsewhere, her turns wait instead of starting another session', async t => {
@@ -1257,7 +1285,7 @@ test('simulated publications and notification retries are asked and answered in 
   assert.equal(await secretary.speakNext(), false, 'each is raised once');
   const raised = secretary.messages().at(-1).text;
   assert.doesNotMatch(raised, /job-1|修复导出/);
-  assert.match(raised, /运营部·GAMMA（gamma）：模拟发布到 fixture-web 等他审批.*publication gamma send-1/);
+  assert.match(raised, /内容创作部·GAMMA（gamma）：模拟发布到 fixture-web 等他审批.*publication gamma send-1/);
   assert.match(raised, /publish gamma drop-1 approve 或 cancel）\n.*publish gamma send-1 approve 或 cancel）$/);
   replies.push('两份模拟发布等你决定。');
   assert.equal(await secretary.answerNext(), true, 'first show the frozen questions without acting on a department event');
@@ -1435,6 +1463,24 @@ test('overlapping blocked reports for a known draft raise only its latest status
   assert.equal(await secretary.speakNext(), false);
   assert.equal(storage.db.prepare("SELECT count(*) AS n FROM department_reports WHERE json_extract(body,'$.causationId')='draft-primary'").get().n,
     2, 'older evidence is retained');
+});
+
+test('owner questions overtake queued reports and ticket lookups skip a busy model',async t=>{
+  const {secretary,storage,replies,prompts,clock}=await setup(t);
+  storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES ('owner','report',?,'日报','thinking','department')").run(clock.value);
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  replies.push(async()=>{entered.resolve(); await release.promise; return '已回复';},'收到日报');
+  secretary.say('请回答老板的问题','owner-first');
+  const turn=secretary.answerNext();
+  try {
+    await entered.promise;
+    assert.match(prompts.at(-1),/请回答老板的问题/);
+    const id=secretary.say('WW-99999 现在什么进度？','lookup');
+    assert.match(secretary.messages(1,id)[0].reply,/找不到工单 WW-99999/);
+    assert.equal(prompts.length,1);
+  } finally {release.resolve();await turn;}
+  await secretary.answerNext();
+  assert.match(prompts.at(-1),/日报/);
 });
 
 test('the scoped owner inbox returns an admission receipt and handles status, safe cancellation and inert capture without a model', async t => {
@@ -2084,4 +2130,126 @@ test('a terminal secretary local idea action does not claim a delegation when it
   const {reply,actions}=secretary.messages(1,id)[0];
   assert.doesNotMatch(reply,/交代下去|派给|派单|工单/);
   assert.ok(actions.some(action=>action.type==='idea'&&action.status==='done'));
+});
+
+test('a contextual owner dispatch plan produces one verified engineering ticket without a mailbox tool call', async t => {
+  const {storage,workspace,secretary,replies,prompts,delivery,clock}=await setup(t);
+  const repo=join(workspace,'followup-repo'),run=promisify(execFile);
+  await mkdir(repo);
+  await run('git',['init','-b','main',repo]);
+  await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  const source=eventId=>({channel:'feishu',account:'support',binding:'owner-binding',thread:'project',eventId});
+  const old=source('old');
+  secretary.say('OLD-SAME-THREAD-EXPIRED-FIXTURE',scopedMessageId(old),[],old);
+  replies.push('这是较早的另一件事。');
+  assert.equal(await secretary.answerNext(),true);
+  clock.value+=61*60_000;
+  const unrelated={...source('different'),thread:'unrelated'};
+  secretary.say('PRIVATE-UNRELATED-FIXTURE',scopedMessageId(unrelated),[],unrelated);
+  replies.push('另一个会话的答复。');
+  assert.equal(await secretary.answerNext(),true);
+  const previous=source('previous');
+  secretary.say('Alpha 项目里，现场收到 40007，先定位草稿上传回执。',scopedMessageId(previous),[],previous);
+  replies.push('可以让研发只调查，不重新上传。');
+  assert.equal(await secretary.answerNext(),true);
+  const current=source('current'), id=scopedMessageId(current);
+  secretary.say('那让研发部调查一下？',id,[],current);
+  const proposal=JSON.stringify({engineeringDispatch:{sourceMessageId:id,projectId:'alpha',
+    goal:'调查草稿上传回执的 40007，只定位原因，不重试上传'}});
+  replies.push(proposal);
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(prompts.at(-1),/现场收到 40007/);
+  assert.doesNotMatch(prompts.at(-1),/PRIVATE-UNRELATED-FIXTURE|OLD-SAME-THREAD-EXPIRED-FIXTURE/);
+  const jobs=delivery.overview('alpha');
+  assert.equal(jobs.length,1);
+  assert.match(jobs[0].goal,/只定位原因，不重试上传/);
+  assert.match(secretary.messages(1,id)[0].reply,new RegExp('工单 '+jobs[0].ticketKey+' 已登记'));
+  assert.equal(secretary.messageReceipt(id).domainCommands[0].ticketKey,jobs[0].ticketKey);
+  assert.equal(secretary.say('那让研发部调查一下？',id,[],current),id);
+  assert.equal(await secretary.answerNext(),false);
+  assert.equal(delivery.overview('alpha').length,1);
+});
+
+test('a contextual owner dispatch plan cannot issue from an old message, prose, or an unresolved tool receipt', async t => {
+  const {storage,secretary,replies,delivery}=await setup(t);
+  const plan=sourceMessageId=>JSON.stringify({engineeringDispatch:{sourceMessageId,projectId:'alpha',goal:'只定位问题'}});
+  const current=secretary.say('你确定一个排查目标了吗？','typed-mismatched-binding');
+  replies.push(plan('past-member'));
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(1,current)[0].reply,/没有登记/);
+  const quoted=secretary.say('这个 JSON 的字段是什么？','typed-quoted-json');
+  replies.push('示例，不执行：'+plan(quoted));
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(1,quoted)[0].reply,/示例，不执行/);
+  const unresolved=secretary.say('研发可以查一下吗？','typed-unknown-work');
+  const insert=storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+    VALUES ('owner','old-unknown-op',?,'test','started',0)`);
+  insert.run(unresolved);
+  replies.push(plan(unresolved));
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(1,unresolved)[0].reply,/原派单结果未确认。没有另开工单/);
+  assert.equal(delivery.overview('alpha').length,0);
+});
+
+for (const unresolved of [false,true]) test('a contextual owner dispatch plan restart does not reissue a '+(unresolved?'pending':'completed')+' handoff',async t=>{
+  const {storage,workspace,secretary,replies,turns,delivery,restartSecretary}=await setup(t,{track:true});
+  const run=promisify(execFile), repo=join(workspace,'receipt-repo');
+  await mkdir(repo);
+  await run('git',['init','-b','main',repo]);
+  await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  const id=secretary.say('请让 Alpha 研发查一下上传回执','typed-restart');
+  storage.db.exec(`CREATE TEMP TRIGGER typed_lose_reply BEFORE UPDATE OF reply ON secretary_messages
+    WHEN OLD.id='typed-restart' BEGIN SELECT RAISE(ABORT,'fixture after known native output'); END;`);
+  replies.push(()=>{
+    if (unresolved) storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+      VALUES ('owner','unsettled-dispatch',?,'fixture','started',0)`).run(id);
+    return JSON.stringify({engineeringDispatch:{sourceMessageId:id,projectId:'alpha',goal:'核查上传回执'}});
+  });
+  await assert.rejects(secretary.answerNext(),/fixture after known native output/);
+  storage.db.exec('DROP TRIGGER typed_lose_reply;');
+  assert.equal(secretary.messageReceipt(id).replyState,'queued');
+  assert.equal(turns.length,1);
+  const before=delivery.overview('alpha');
+  assert.equal(before.length,unresolved?0:1);
+  const restarted=restartSecretary();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(turns.length,1,'reuse the exact completed model output, not another model run');
+  assert.equal(delivery.overview('alpha').length,before.length);
+  assert.match(restarted.messages(1,id)[0].reply,unresolved?/原派单结果未确认。没有另开工单/
+    :new RegExp('工单 '+before[0].ticketKey+' 已登记'));
+});
+
+test('the secretary routes an explicit source rewrite to its own durable tool, not a revision', async t => {
+  const rewrites = [];
+  const { secretary, replies } = await setup(t,{operations:{
+    rewriteDraft(input, op) { rewrites.push({input,op}); return {ok:true,draftId:'draft-1',revision:4}; },
+    reviseDraft() { assert.fail('source rewrite used the old revision path'); },
+  }});
+  const results = [];
+  secretary.say('WW-12345 用原材料重新写，旧稿只备份');
+  replies.push(async tool => {
+    results.push(await tool('rewrite-draft','WW-12345','--note','用原材料重写，旧稿只备份'));
+    results.push(await tool('rewrite-draft','WW-12345','--note','用原材料重写，旧稿只备份'));
+    return '已另排重写，不沿用旧正文。';
+  });
+  await secretary.answerNext();
+  assert.equal(rewrites.length,1,'exact tool replay uses the durable receipt');
+  assert.match(rewrites[0].op,/^secretary-/);
+  assert.deepEqual(rewrites[0].input,{draftId:'WW-12345',note:'用原材料重写，旧稿只备份'});
+  assert.equal(results[0].code,0);
+  assert.match(results[0].out,/原稿单另排重写.*旧稿保留，未上传/);
+  assert.equal(results[1].out,results[0].out);
+});
+
+test('a current model plan cannot override an owner refusal or a status question', async t=>{
+  const {secretary,replies,delivery}=await setup(t);
+  for (const words of ['只解释一下这个错误，别派单，也不要让研发执行。','让研发调查一下？先别派单','今天有什么进展？']) {
+    const id=secretary.say(words);
+    replies.push(JSON.stringify({engineeringDispatch:{sourceMessageId:id,projectId:'alpha',goal:'调查上传错误'}}));
+    await secretary.answerNext();
+    assert.match(secretary.messages(1,id)[0].reply,/没有登记|未登记/);
+    assert.equal(delivery.overview('alpha').length,0);
+  }
 });

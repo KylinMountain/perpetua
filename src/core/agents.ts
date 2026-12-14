@@ -35,6 +35,11 @@ export const agentRoles = {
   lab: { label: '研究与验证', department: 'lab', step: null, supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
 } as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
 export type AgentRole = keyof typeof agentRoles;
+// The step whose tool a person follows until their own profile names one.
+export const employeeAgentStep: Record<string,AgentRole> = {
+  secretary:'secretary', product:'secretary', business_lead:'secretary', product_operator:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+  reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab',
+};
 
 // Editorial steps where the Owner may pin a skill from ~/.agents/skills.
 export const skillRoles = ['operations.writer','operations.reviewer'] as const satisfies readonly AgentRole[];
@@ -357,6 +362,16 @@ export class AgentRoster {
       pending.push(task);
     }
     return Promise.all(pending).then(() => {});
+  }
+
+  /** A cheap, synchronous guess for choosing between tools: DSH has no quota API; a quota-metered tool
+   * looks usable only with a reading on record that is not exhausted. The real check stays checkQuota. */
+  looksUsable(kind: AgentKind): boolean {
+    if (kind === 'dsh') return true;
+    if (kind === 'codex' && this.now() < this.codexBlockedUntil) return false;
+    const reading = this.quotas.get(kind);
+    return Boolean(reading && !reading.blocked && reading.windows.length && reading.windows.every(window =>
+      Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < (kind === 'codex' ? codexQuotaCeiling : 100)));
   }
 
   async checkQuota(kind: string, signal?: AbortSignal) {

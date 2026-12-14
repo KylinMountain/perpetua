@@ -64,8 +64,8 @@ test('the Owner dashboard counts a still-running DSH writer but leaves the revie
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.locator('#team-now [data-employee="fixture-writer"].working').getByText('写稿').waitFor();
   await page.locator('#team-now [data-employee="fixture-reviewer"]').getByText('空闲').waitFor();
-  await page.locator('#running').getByText('运营部 · 测试执笔').waitFor();
-  assert.equal(await page.locator('#running').getByText('运营部 · 测试审稿').count(), 0);
+  await page.locator('#running').getByText('内容创作部 · 测试执笔').waitFor();
+  assert.equal(await page.locator('#running').getByText('内容创作部 · 测试审稿').count(), 0);
   // A job waiting for quota is Todo on the board; 公司此刻 and 进行中 must agree and show its engineer idle.
   await page.locator('#team-now [data-employee="fixture-engineer"]').getByText('空闲').waitFor();
   assert.equal(await page.locator('#running').getByText('研发部 · 测试研发').count(), 0);
@@ -110,7 +110,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     await page.setViewportSize({ width, height: 940 });
     for (const [route, title, empty] of [
       ['secretary', '秘书', '暂无简报或待决定事项。'], ['dev', '研发部', '暂无项目。'],
-      ['ops', '运营部', '暂无已发布内容的数据。'], ['lab', '实验室', '暂无想法。'],
+      ['ops', '内容创作部', '暂无已发布内容的数据。'], ['lab', '实验室', '暂无想法。'],
       ['settings', '设置', hasDiscovery ? '尚未设置项目目录。' : '项目来源接口尚未接入。'],
     ]) {
       await page.locator('.sidebar a[href="#/' + route + '"]').click();
@@ -381,7 +381,7 @@ test('Owner manages the default team in Settings, sees a named employee work and
   await page.locator('.sidebar a[href="#/settings"]').click();
   await page.locator('.settings-tabs a[href="#/settings/team"]').click();
   const engineer = delivery.team.resolveRecipient({role:'engineer'}).employeeId;
-  assert.equal(delivery.team.overview().teams.length,3);
+  assert.equal(delivery.team.overview().teams.length,4);
   await page.locator('#settings-team-list .member-row').filter({has:page.locator('a[href="#/employees/' + engineer + '"]')}).getByRole('button',{name:'编辑档案'}).click();
   await page.getByLabel('姓名').fill('小林');
   await page.locator('#employee-profile-instructions summary').click();
@@ -557,7 +557,7 @@ test('the secretary page shows a lab researcher busy while the research attempt 
   await page.route('**/v1/employees', route => route.fulfill({ json: { employees, jobs: [], drafts: [] } }));
   let attemptState = 'running';
   await page.route('**/v1/lab', route => route.fulfill({ json: { policies: [], ideas: [
-    { id: 'idea-1', text: '研究如何在本机部署 Qwen4 35B', state: 'proposed', employeeId: 'lab-1', attemptState, phase: 'research' }] } }));
+    { id: 'idea-1', text: '研究如何在本机部署 Qwen4 35B', state: 'proposed', employeeId: 'lab-1', attemptState, status: attemptState ? 'in_progress' : 'backlog', phase: 'research' }] } }));
   await page.goto('http://127.0.0.1:' + server.address().port + '/');
   await page.locator('#token').fill(token);
   await page.locator('#connect button').click();
@@ -794,4 +794,65 @@ test('article page exposes three channel drafts and posts only after explicit co
   assert.deepEqual(calls,[{platform:'xiaohongshu',digest,revision:0}]);
   assert.match(await link.getAttribute('href'),/^https:\/\/creator\.xiaohongshu\.com\//);
   assert.deepEqual(errors,[]);
+});
+
+test('draft rewrite is explicitly confirmed and earlier native attempts are folded under the same article', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  const token = 'fixture-draft-rewrite';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); storage.close(); });
+  const page = await browser.newPage({ viewport: { width: 390, height: 736 } });
+  const writes = [];
+  const errors = [];
+  let queued = false;
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/v1/operations/drafts/fresh/lifecycle', route => route.fulfill({ json: {
+    draft: { directiveId: 'fresh', state: 'written' },
+    source: { title: '原材料案例', urls: ['https://example.test/source'] },
+    job: { stage: queued ? 'write' : 'review', state: queued ? 'pending' : 'complete', revision: queued ? 4 : 3, ticketKey: 'WW-00042' },
+    sessions: [
+      { backend: 'dsh', state: 'available', startedAt: 3, attempts: [4], nativeSessionId: 'new-session' },
+      { backend: 'dsh', state: 'available', startedAt: 2, attempts: [3], nativeSessionId: 'old-session', reason: 'context_or_backend_changed' },
+    ],
+  }}));
+  await page.route('**/v1/operations/drafts/fresh/article', route => route.fulfill({ status: 404, json: { error: 'draft_text_not_found' } }));
+  await page.route('**/v1/tickets/WW-00042/trash', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: {status:'ready',title:'原材料案例',files:3,confirmation:'preview-token'} });
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: { status:'archived',key:'WW-00042',recoverable:true } });
+  });
+  await page.route('**/v1/operations/rewrite-draft', route => {
+    writes.push(route.request().postDataJSON());
+    queued = true;
+    return route.fulfill({ json: { ok: true, draftId: 'fresh', revision: 4 } });
+  });
+  await page.goto('http://127.0.0.1:' + server.address().port + '/#/article/fresh');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button', {name: '连接', exact: true}).click();
+  const button = page.getByRole('button', {name: '从原材料重写'});
+  await button.waitFor();
+  const sessions = page.locator('#article-sessions');
+  try { await sessions.getByText('会话 ID new-session').waitFor({timeout: 3000}); } catch (error) { assert.deepEqual(errors.map(String), [], 'page errors'); throw error; }
+  assert.equal(await sessions.getByText('会话 ID old-session').isVisible(), false);
+  await sessions.getByText('历史尝试（1）').click();
+  await sessions.getByText('会话 ID old-session').waitFor({timeout: 3000});
+  const confirm = page.getByRole('dialog', {name: '确认动作'});
+  await page.getByRole('button', {name: '删除稿单和本地产物', exact: true}).click();
+  await confirm.getByText(/3 个本地文件.*不删除任何平台/).waitFor();
+  assert.deepEqual(writes, []);
+  await confirm.getByRole('button', {name: '返回'}).click();
+  assert.deepEqual(writes, []);
+  await button.click();
+  await confirm.getByText(/不参考现稿或旧审稿报告/).waitFor();
+  assert.deepEqual(writes, []);
+  await confirm.getByRole('button', {name: '返回'}).click();
+  assert.deepEqual(writes, []);
+  await button.click();
+  await confirm.getByRole('button', {name: '确认执行'}).click();
+  await button.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes, [{ draftId: 'fresh', expectedRevision: 3 }]);
+  assert.deepEqual(errors, []);
 });

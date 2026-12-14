@@ -10,6 +10,8 @@
 
 *The secretary home screen with sample data. Ask a question in the text box, review the answer, and confirm a proposed action when needed.*
 
+[Discussion room guide](docs/24-secretary-departments.md#8-讨论室) · [PP-00129 implementation handoff](docs/reviews/PP-00129-handoff.md)
+
 ## Start with the secretary
 
 Try **“What needs my attention today?”**, **“Pause Notebook for a week”**, or **“Save an idea for a reading tracker.”** The secretary is a persistent agent with a conversation and its own memory. It can answer from project reports and propose supported actions for you to confirm. Morning and evening briefs bring together progress, blockers, and decisions.

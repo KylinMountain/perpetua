@@ -1,3 +1,6 @@
+import { TicketTrash } from './ticket-trash.js';
+import { DesignWork } from './design-work.js';
+import { designAdapter } from './design-adapter.js';
 import { captureDaemonClaudeReviewAuthorization } from './claude-review-auth.js';
 import { executionCapacity } from './execution-protocol.js';
 import { EngineeringDelivery, engineeringPrototypeStatus } from '../business/engineering/index.js';
@@ -35,7 +38,8 @@ import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-
 import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from './codex-text.js';
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
-import { AgentRoster, locateAgent } from './agents.js';
+import { AgentRoster, employeeAgentStep, locateAgent } from './agents.js';
+import type { AgentKind } from './agent-definitions.js';
 import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from '../business/engineering/index.js';
 import { SecretaryAgent } from './secretary-agent.js';
@@ -355,7 +359,26 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         if (state !== 'ready' && state !== 'degraded') throw new Error('runtime_not_ready');
         return secretary.say(text, messageId, images, origin);
       } });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
+    const designWork = new DesignWork({db:storage.db,owner:ownerId,governance,team:delivery.team,
+      agent:(preferred,role)=>{
+        const step=employeeAgentStep[role ?? ''] ?? 'engineering';
+        const kind=preferred ?? agents.chosen(step);
+        const resolve=(k:AgentKind)=>k==='claude' ? (claude ? {kind:k,bin:claude.bin} : undefined) : agents.agentFor(step,k);
+        // Meetings are text only. When a person's tool has no text path here (Claude Code without the text
+        // adapter), they still take part through a tool that does, rather than dropping out of every meeting.
+        const own=resolve(kind);
+        if(own) return own;
+        // A stand-in that looks out of quota would only fail the meeting's next call, so it goes last.
+        const order=(['codex','dsh'] as AgentKind[]).filter(k=>k!==kind)
+          .sort((a,b)=>Number(agents.looksUsable(b))-Number(agents.looksUsable(a)));
+        const standIn=order.map(resolve).find(Boolean);
+        return standIn && {...standIn,standIn:kind};
+      },
+      invoke:designAdapter(claude),checkQuota,slots,wake:workTransitions.wake,
+      dispatch:(input,accept)=>delivery.dispatch(input,accept)});
+    designWork.recover();
+    const ticketTrash = new TicketTrash(storage.db, governance, ownerId);
+    const control = { ownerId, token, ticketTrash, designWork, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       workStatus: (key: string) => ticketStatus(storage!.db, ownerId, key, Date.now(), {
         draft: draftId => operations.draftStatus(draftId), idea: ideaId => exploration.list(ownerId, ideaId)[0],
       }),
@@ -378,10 +401,11 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     if (stopping) server.close();
     // Engineering tickets close when their PRs merge: the local gh is asked every few minutes.
     const pullRequests = new TicketPullRequestWatcher(storage.db, ownerId, delivery);
-    // 运营部 drafts and 实验室 explorations get their ticket keys shortly after they start.
+    // 内容创作部 drafts and 实验室 explorations get their ticket keys shortly after they start.
     const ticketIndex = new TicketIndex(storage.db, ownerId);
     let indexedAt = -Infinity;
     const observers: RuntimeObserver[] = [
+      { id:'design-work',work:workSchedule,step:signal=>designWork.next(signal) },
       { id: 'github-releases', step: signal => observeGitHubReleases(governance, ownerId, signal) },
       { id: 'root-projects', step: () => rootProjects.due() },
       { id: 'pull-request-watch', step: signal => pullRequests.next(signal) },
