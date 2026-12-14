@@ -5084,6 +5084,8 @@ for(const rewrite of [false,true]) test('independent scheduled writers overlap i
     assert.equal(calls.length,rewrite?4:2);
     assert.notEqual(calls.at(-2).dir,calls.at(-1).dir);
     for(const call of calls.slice(-2)) assert.equal(call.cwd,call.dir);
+    assert.equal(await step(),true,'deliver B while A is still writing');
+    assert.equal(operations.overview().jobs.find(job=>job.draftId===ids[1]).state,'complete');
     assert.equal(operations.activeDrafts.size,1);
   } finally { gate.resolve(); await first; }
 });

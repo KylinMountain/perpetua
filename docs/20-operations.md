@@ -41,4 +41,4 @@ capabilities/health/readMetrics/readFeedback/preparePublication/publish/reconcil
 
 ### 同一公众号的并行写稿
 
-在工作台交给秘书两篇独立稿件，或分别从原材料重写。后台写手各自在本篇目录启动，执行额度充足时第二篇可在第一篇交付前开工。核对两张稿单的写稿时间和各自的 final.md。同一篇仍互斥，项目级审稿或未确认结束的重叠会话会阻止开工。见 [ADR 014](adr/014-draft-writer-scope.md)。
+在工作台交给秘书两篇独立稿件，或分别从原材料重写。后台写手各自在本篇目录启动，执行额度充足时第二篇可在第一篇仍在写作时开工并交稿。核对两张稿单的写稿时间和各自的 final.md。同一篇仍互斥，项目级审稿或未确认结束的重叠会话会阻止开工。见 [ADR 014](adr/014-draft-writer-scope.md)。

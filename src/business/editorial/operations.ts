@@ -3059,6 +3059,9 @@ export class Operations {
 
   private writerScope(job:DraftJob, separate:boolean) {
     const root=this.editorialProjectScope(job.project_id) ?? dirname(dirname(job.directory));
+    // Local handoff reads only this article and never launches a reviewer.
+    if (job.stage==='review' && (job.reason==='writer_handoff' || job.reason==='revision_finalization')
+      && dirname(job.directory)===join(root,'drafts')) return job.directory;
     // Inline reviews can use the project root. Preserve the original scope on replay.
     if (job.stage==='write' && (separate || this.isSourceRewrite(job.draft_id,job.revision))
       && dirname(job.directory)===join(root,'drafts')) {
