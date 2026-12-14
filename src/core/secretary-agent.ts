@@ -99,6 +99,25 @@ const maxBatchedMessages = 10;
 const toolScript = fileURLToPath(new URL('../secretary-tool.js', import.meta.url));
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
+// A quoted title, a tool-generated note or a request for another ticket cannot authorize a rewrite.
+function authorizesRewrite(messages: string[], draftId: string, tickets: TicketIndex) {
+  const target = tickets.recordId('draft', draftId);
+  const instructions = messages.map(text => text.replace(/^关于稿件《.*?》[：:]/u, '')
+    .replace(/“[^”]*”|「[^」]*」|『[^』]*』|《[^》]*》|‘[^’]*’|"[^"]*"|'[^']*'|\x60[^\x60]*\x60/gu, ' '));
+  if (instructions.some(line => /[?？]|为什么|怎么就|是否|能否|可否|不是|并非|不必|不用从|不要再|(?:不要|不想|禁止|别|无需|不需要|没有要求)[^，。；]{0,24}(?:重写|重新写)|只改|仅改|(?:重写|重新写)[^，。；]{0,16}[吗嘛]|(?:重写|重新写)(?:了)?么/u.test(line))) return false;
+  const explicit = /(?:从|使用|用|基于|按|拿)(?:原始|原来|原|源)的?(?:材料|素材|链接|资料|信源|来源)\s*(?:开始|出发)?(?:重写|重新写|写一篇|另写|再写)|推倒重写|整篇重写|全文重写|(?:不用|不沿用)(?:旧稿|原稿|现稿).{0,15}(?:重写|重新写)/u;
+  const ids = (text: string) => (text.match(/draft-[a-z0-9-]+|[a-z]{2,5}-\d{5,}/gi) ?? [])
+    .map(key => tickets.recordId('draft', /^draft-/i.test(key) ? key : key.toUpperCase()));
+  const named = new Set(instructions.flatMap(ids));
+  return instructions.some(line => line.split(/[，,。；;！\n]/u).some(clause => {
+    if (!explicit.test(clause) || /(?:重写|重新写)\s*(?:一下)?(?:标题|开头|结尾|导语|摘要|第|这段)/u.test(clause)) return false;
+    if (named.size === 0) return true;
+    const keys = ids(clause);
+    if (!keys.length) return named.size === 1 && ids(line).includes(target);
+    return keys.includes(target) && (keys.length === 1 || /都|全部|一起|分别/u.test(clause));
+  }));
+}
+
 function parseToolArgs(args: string[]) {
   const [name,...rest] = args;
   const positional: string[] = [], flags = new Map<string,string | true>();
@@ -1908,17 +1927,8 @@ export class SecretaryAgent {
       const draftId = positional[0], note = text('note')?.trim();
       if (!draftId) return fail('请指定要重写的 WW 工单号或稿件 ID。');
       if ((note?.length ?? 0) > ownerNoteLimit) return fail(`重写要求超过 ${ownerNoteLimit} 字，请先精简这次要点。`);
-      // Only current owner instructions can authorize a fresh manuscript.
-      const instructions = this.toolMessage?.texts.map(line => line.replace(/^关于稿件《.*?》[：:]/u,'').trim()) ?? [];
-      const explicit = /(?:从|使用|用|基于|按|拿)(?:原始|原来|原|源)的?(?:材料|素材|链接|资料|信源|来源)[^。！？?]{0,24}?(?:重写|重新写|写一篇|另写|再写)|推倒重写|整篇重写|全文重写|(?:不用|不沿用)(?:旧稿|原稿|现稿).{0,15}(?:重写|重新写)/u;
-      const target = new TicketIndex(this.db,this.ownerId).recordId('draft',draftId);
-      const allowed = instructions.some(line=>{
-        const keys = line.match(/WW-\d{5,}/gi) ?? [];
-        return explicit.test(line) && (!keys.length || keys.some(key=>
-          new TicketIndex(this.db,this.ownerId).recordId('draft',key.toUpperCase())===target));
-      });
-      if (!allowed || instructions.some(line=>
-        /[?？]|为什么|怎么就|是否|能否|可否|别再|不用从|不必|不要再|(?:不要|不想|禁止|别|无需|不需要|没有要求)[^，。；]{0,16}(?:重写|重新写)|只改|仅改/u.test(line)))
+      const tickets = new TicketIndex(this.db,this.ownerId);
+      if (!authorizesRewrite(this.toolMessage?.texts ?? [], draftId, tickets))
         return fail('本轮没有明确授权从原材料重写。保留现稿，局部修改用 revise-draft，失败时请报告原因。');
       const result = this.config.operations.rewriteDraft({ draftId, ...(note ? {note} : {}) },this.operationId);
       return result.ok ? {ok:true,output:'已在原稿单另排重写（第 '+(result.revision+1)+' 版），只用原始材料。旧稿保留，未上传。'}
