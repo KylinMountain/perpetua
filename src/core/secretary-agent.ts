@@ -2537,9 +2537,14 @@ export class SecretaryAgent {
 
   private verifyDraftReply(reply:string, words:string) {
     // Never turn a model's aggregate claim into evidence for an unnamed article.
-    const draftClaim=/(?:已|都|成功|完成|现在|确认|均).{0,32}(?:推到|推送|上传|在|进|存入|同步|保存|写入).{0,12}草稿箱|(?:已经|都|均)?在(?:公众号)?草稿箱(?:里|中|了|，等你群发)|(?:推到|进了|存入)公众号草稿箱了/u;
+    const draftClaim=/(?:已|都|成功|完成|现在|确认|均).{0,32}(?:推到|推入|推送|上传|在|进|存入|同步|保存|写入).{0,12}草稿箱|(?<![没不请未别要需再先可能])在(?:公众号)?草稿箱(?:里|中|了|$)|(?:推到|进了|存入)公众号草稿箱了/u;
     const uploadClaim=/(?:上传|推送|推到公众号|进草稿箱|存入草稿箱)(?:已|都|全部|均)?(?:完成|成功|好了|完毕)|(?:已|已经)(?:成功)?(?:上传|推送)(?:了|到公众号|[。！!，,]|$)/u;
-    if (!draftClaim.test(reply) && !(uploadClaim.test(reply) && /公众号|草稿箱|稿件|篇|[A-Z]{2,5}-\d{5,}/i.test(words+reply))) return reply;
+    const aboutDraft=/公众号|草稿箱|稿件|篇|[A-Z]{2,5}-\d{5,}/i.test(words+reply);
+    const claimsSuccess=reply.split(/[，,。！？!?；;\n]/u).some(part=>{
+      const positive=part.replace(/(?:没有|没|未|不|无法)(?:能|成功|曾)?(?:在|上传|推送|推到|推入|进入|存入)|(?:上传|推送)(?:失败|未成功)/gu,'\n');
+      return draftClaim.test(positive) || (aboutDraft && uploadClaim.test(positive));
+    });
+    if (!claimsSuccess) return reply;
     const keys=[...new Set((words+'\n'+reply).toUpperCase().match(/\b[A-Z]{2,5}-\d{5,}\b/g) ?? [])];
     const lines:string[]=[];
     for (const key of keys.slice(0,20)) {
