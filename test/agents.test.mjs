@@ -273,3 +273,16 @@ test('a stand-in tool counts as usable only with an unexhausted quota reading on
   await roster.refreshQuotas(true, ['codex']);
   assert.equal(roster.looksUsable('codex'), true);
 });
+
+test('API Codex admits calls without subscription probes and leaves Claude guarded', async t => {
+  const { storage } = await setup(t);
+  const probes = [];
+  const roster = new AgentRoster(storage.db, 'owner', { bins: { codex: '/api', claude: '/claude' },
+    codexApi: true, readQuota: async agent => { probes.push(agent.kind); } });
+  await roster.refreshQuotas(true);
+  await roster.checkQuota('codex');
+  assert.equal(roster.looksUsable('codex'), true);
+  assert.equal(roster.overview().agents.find(a => a.kind === 'codex').quotaSupported, false);
+  await assert.rejects(roster.checkQuota('claude'));
+  assert.deepEqual(probes, ['claude']);
+});

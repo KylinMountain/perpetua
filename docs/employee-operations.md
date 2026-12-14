@@ -69,3 +69,7 @@ The built-in local fixture node uses two execution slots by default. Set `PERPET
 Follow the [runtime walkthrough](p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](p2-dsh.md) to configure a planner and connect a DSH profile.
 
 See [execution backends](p3-adapters.md) for Codex, Claude Code, and ACP, [portfolio operations](p4-portfolio.md) for budgets and usage receipts, and [web and desktop setup](p5-desktop.md) for installation and remote access.
+
+## API-billed Codex agent
+
+Set PERPETUA_AGENT_CODEX_BIN to the absolute executable path and PERPETUA_AGENT_CODEX_BILLING=api in the daemon environment. Restart and select Codex for engineering new sessions. Verify that /v1/agents reports available=true and quotaSupported=false for Codex. Department daily limits and actual provider errors still apply. Remove the billing setting to restore subscription checks. This affects all Codex agent roles, independent of PERPETUA_CODEX_BIN. See [ADR 013](adr/013-codex-api.md).
