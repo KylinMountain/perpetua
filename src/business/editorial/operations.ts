@@ -138,7 +138,7 @@ const retryRequestMs = 60_000;
 const signalInput = z.strictObject({
   source: id, externalId: z.string().min(1).max(256), action: z.enum(['share', 'repost', 'favorite', 'like', 'read']),
   url: z.string().url().max(2048).refine(url => /^https?:/.test(url)), title: z.string().trim().max(500).optional(),
-  text: z.string().trim().max(20_000).optional(), occurredAt: z.number().int().positive(),
+  text: z.string().trim().optional(), occurredAt: z.number().int().positive(),
 });
 export const signalBatch = z.strictObject({ signals: z.array(signalInput).min(1).max(500) });
 export const scheduleRequest = z.strictObject({ projectId: id, time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable() });

@@ -30,6 +30,8 @@ import { employeeDepartments } from './employee-team.js';
 import type { executionCapacity } from './execution-protocol.js';
 
 const maxBodyBytes = 128 * 1024;
+// Match the KnowLeaf bridge envelope for a single long article.
+const maxReadingSignalBytes = 80 * 1024 * 1024;
 // A message to the secretary may carry up to four pictures (screenshots), each at most 5 MiB.
 const maxImageBytes = 5 * 1024 * 1024;
 const maxSecretaryMessageBytes = 4 * Math.ceil(maxImageBytes * 4 / 3) + maxBodyBytes;
@@ -430,7 +432,7 @@ export function controlServer(governance: Governance, config: {
         return json(response, 200, { results });
       }
       if (request.method === 'POST' && url.pathname === '/v1/reading-signals') {
-        return json(response, 200, operations().pushSignals(await body(request)));
+        return json(response, 200, operations().pushSignals(await body(request, maxReadingSignalBytes)));
       }
       if (request.method === 'POST' && url.pathname === '/v1/agents/engineering') {
         agents().setEngineering(await body(request));

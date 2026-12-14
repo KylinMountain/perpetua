@@ -1255,7 +1255,12 @@ test('collectors push through the control API, and topics come back over it', as
   assert.equal((await fetch(base + '/reading-signals', { method: 'POST', body: '{}' })).status, 401);
   assert.deepEqual(await (await post('/reading-signals', { signals: [signal('1', '2026-11-25T01:00:00Z')] })).json(), { received: 1, updated: 0 });
   assert.equal((await post('/reading-signals', { signals: [{ source: 'x' }] })).status, 400);
+  const text = '长文'.repeat(25_000) + '末尾';
+  const article = signal('1', '2026-11-25T01:00:00Z', { text });
+  assert.deepEqual(await (await post('/reading-signals', { signals: [article] })).json(), { received: 0, updated: 1 });
+  assert.equal((await post('/operations/schedule', { text })).status, 413);
   const day = await (await fetch(base + '/reading-signals?day=2026-11-25', { headers })).json();
+  assert.equal(day.signals[0].text, text);
   assert.deepEqual([day.timeZone, day.signals.length], ['Asia/Shanghai', 1]);
   assert.equal((await post('/operations/schedule', { projectId: 'wechat', time: '25:00' })).status, 400);
   assert.equal((await (await post('/operations/schedule', { projectId: 'wechat', time: '07:30' })).json()).schedules[0].minute, 450);
