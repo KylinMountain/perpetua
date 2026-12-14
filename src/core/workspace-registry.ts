@@ -36,7 +36,7 @@ export type SessionReceipt = { operationId:string; outcome:'completed'|'failed'|
 export type SessionInput = { operationId:string; employeeId:string; scopeKind:'owner'|'project'|'idea';
   projectId?:string; ideaId?:string; taskRef:string; workRequestId?:string; taskId?:string; dispatchId?:string;
   executionRef?:string; attempt?:number; backend:AgentKind|'tool'; integrationRef?:string; backendVersion?:string;
-  nodeId?:string; cwd:string; mode?:'new'|'resume'|'auto'; sessionRef?:string; predecessorSessionRef?:string;
+  nodeId?:string; cwd:string; draftWritePath?:string; mode?:'new'|'resume'|'auto'; sessionRef?:string; predecessorSessionRef?:string;
   contextDigest:string; contextSnapshot?:unknown; reason?:string; capabilities?:SessionCapabilities;
   authorEmployeeId?:string; independentReview?:boolean };
 export type NativeSessionReceipt = { operationId:string; backend?:AgentKind|'tool'; nativeSessionId:string|null;
@@ -75,6 +75,7 @@ const capabilitiesSchema=z.strictObject({ persistent:z.boolean(),historyReadable
 const sessionInput=z.strictObject({ operationId:token,employeeId:id,scopeKind:z.enum(['owner','project','idea']),projectId:id.optional(),ideaId:id.optional(),
   taskRef:token,workRequestId:id.optional(),taskId:id.optional(),dispatchId:id.optional(),executionRef:token.optional(),attempt:z.number().int().positive().optional(),
   backend:z.enum(['claude','codex','dsh','tool']),integrationRef:token.optional(),backendVersion:token.optional(),nodeId:id.optional(),cwd:z.string().min(1).max(4096),
+  draftWritePath:z.string().min(1).max(4096).optional(),
   mode:z.enum(['new','resume','auto']).optional(),sessionRef:token.optional(),predecessorSessionRef:token.optional(),contextDigest:digest,
   contextSnapshot:z.unknown().optional(),reason:z.string().max(1000).optional(),capabilities:capabilitiesSchema.optional(),
   authorEmployeeId:id.optional(),independentReview:z.boolean().optional() });
@@ -763,12 +764,17 @@ export class WorkspaceRegistry {
     return row ? (JSON.parse(String(row.payload)) as SessionInput).mode : undefined;
   }
 
+  draftWritePathForOperation(operationId:string):string|undefined {
+    const use=this.use(operationId);
+    return use ? (JSON.parse(String(use.payload)) as SessionInput).draftWritePath : undefined;
+  }
+
   sessionForOperation(operationId:string):SessionRecord|undefined {
     const use=this.use(operationId);
     return use ? this.session(String(use.session_ref)) : undefined;
   }
 
-  private sessionScope(input:SessionInput, preflight?:{cwd:string;workspace:WorkspaceRecord}) {
+  private sessionScope(input:SessionInput, preflight?:{cwd:string;workspace:WorkspaceRecord;draftDirectory?:string}) {
     this.local(input.nodeId); const employee=this.employee(input.employeeId,true);
     if (input.independentReview && (!input.authorEmployeeId || input.authorEmployeeId===input.employeeId)) fail('independent_reviewer_required');
     if (input.authorEmployeeId) this.employee(input.authorEmployeeId);
@@ -812,10 +818,30 @@ export class WorkspaceRegistry {
     const team=new EmployeeTeam(this.db,this.ownerId,this.now);
     const responsibility=input.projectId?this.db.prepare('SELECT charter_revision,generation FROM responsibilities WHERE owner_id=? AND project_id=?')
       .get(this.ownerId,input.projectId):null;
+    const cwd=preflight?.cwd??canonical(input.cwd);
+    let draftDirectory:string|undefined;
+    // Only a DSH writer running at the project root may claim a narrower delivery path.
+    // Recheck the original database path at commit, including after a historical project move.
+    if (input.draftWritePath!==undefined) {
+      const path=input.draftWritePath, draftId=input.taskRef.slice('draft:'.length);
+      if (input.backend!=='dsh' || input.scopeKind!=='project' || !input.projectId || input.independentReview
+        || !input.taskRef.startsWith('draft:') || !draftId || !input.operationId.startsWith('operations-writer:'+draftId+':')
+        || cwd!==workspace.path || dirname(path)!==join(cwd,'drafts')) fail('invalid_draft_write_path');
+      const draft=this.db.prepare(`SELECT d.directory FROM operations_drafts d JOIN workspace_locations l
+        ON l.owner_id=d.owner_id AND l.project_id=d.project_id AND l.parent_id=? AND l.node_id=?
+        AND l.kind='execution' AND l.purpose='draft' AND l.path=?
+        WHERE d.owner_id=? AND d.project_id=? AND d.directive_id=?`)
+        .get(workspace.id,this.nodeId,path,this.ownerId,input.projectId,draftId);
+      if (typeof draft?.directory!=='string') fail('invalid_draft_write_path');
+      draftDirectory=draft.directory;
+      if (preflight ? preflight.draftDirectory!==draftDirectory : this.resolveProjectPath(input.projectId,draftDirectory)!==path)
+        fail('invalid_draft_write_path');
+      if (!preflight) safeDirectory(cwd,path);
+    }
     const guardDigest=hash(stable({employeeVersion:employee.version,roles:employee.roles,
       memories:team.memories.recall(input.employeeId,input.projectId).map(item=>[item.memoryId,item.version,item.text]),
       projectVersion:project?.version ?? null,responsibility:responsibility ?? null}));
-    return {workspace,guardDigest,cwd:preflight?.cwd??canonical(input.cwd)};
+    return {workspace,guardDigest,cwd,draftDirectory};
   }
 
   private sameScope(row:Row,input:SessionInput) {
@@ -974,7 +1000,7 @@ export class WorkspaceRegistry {
   }
 
   markLaunching(sessionRef:string,input:{operationId:string;costRef?:string},beforeLaunch?:()=>void,
-    preflight?:{cwd:string;workspace:WorkspaceRecord;facts:string;payloadDigest:string}):SessionResult {
+    preflight?:{cwd:string;workspace:WorkspaceRecord;draftDirectory?:string;facts:string;payloadDigest:string}):SessionResult {
     return this.guard(()=>this.transaction(()=>{
       const use=this.use(input.operationId);
       if (!use || use.session_ref!==sessionRef) fail('session_operation_mismatch');
@@ -996,7 +1022,7 @@ export class WorkspaceRegistry {
         ? original.taskRef.slice('draft:'.length)+(original.independentReview?':review':':write') : original.taskRef;
       const admitted=beginExecution(this.db,{ownerId:this.ownerId,domain,taskId,operationId:input.operationId,
         lane:'legacy',inputVersion:String(original.attempt??1)+':'+original.contextDigest,now:this.now(),
-        resources:[{kind:'session',key:sessionRef},{kind:'write_path',key:current.cwd}],
+        resources:[{kind:'session',key:sessionRef},{kind:'write_path',key:original.draftWritePath ?? current.cwd}],
         ...(domain==='secretary'?{}:{parallelLimit:this.executionSlots,provider:{key:original.backend,limit:2}}),
         replacePrepared:true, ...(input.costRef?{costRef:input.costRef}:{})});
       if (admitted.status==='blocked') fail(admitted.reason);

@@ -3023,7 +3023,11 @@ export class Operations {
   private nativeMaterialConflict(scope:string) {
     // A running or unknown native session still owns its physical footprint,
     // including against our preparatory file writes before committing launch.
-    return this.db.prepare(`SELECT DISTINCT s.cwd FROM workspace_sessions s JOIN workspace_session_uses u
+    return this.db.prepare(`SELECT DISTINCT coalesce((SELECT json_extract(r.value,'$.key')
+        FROM execution_attempts a, json_each(a.resources) r
+        WHERE a.owner_id=u.owner_id AND a.operation_id=u.operation_id AND a.domain='editorial'
+          AND json_extract(r.value,'$.kind')='write_path' LIMIT 1),s.cwd) AS cwd
+      FROM workspace_sessions s JOIN workspace_session_uses u
       ON u.owner_id=s.owner_id AND u.session_ref=s.id
       WHERE s.owner_id=? AND u.state IN ('launching','unknown')`).all(this.ownerId)
       .some(row => this.overlappingEditorialScopes(scope,String(row.cwd)));
@@ -3042,7 +3046,8 @@ export class Operations {
     if (job.stage==='write' && (separate || this.isSourceRewrite(job.draft_id,job.revision))
       && dirname(job.directory)===join(root,'drafts')) {
       const earlier = this.config.workspaces?.sessionForOperation(this.writerOperation(job));
-      if (!earlier || this.projectPath(job.project_id,earlier.cwd)===job.directory) return job.directory;
+      if (!earlier || this.projectPath(job.project_id,earlier.cwd)===job.directory
+        || this.config.workspaces?.draftWritePathForOperation(this.writerOperation(job))===job.directory) return job.directory;
     }
     return root;
   }
@@ -3217,7 +3222,7 @@ export class Operations {
             note: job.owner_note, originalWords: !topic.urls.length && !brief?.research.length && !editorial ? brief?.note : undefined }
             : { topic, priorReview: previous?.result_json ?? null }),
           source: editorial ? JSON.parse(editorial.material) : null };
-        // Use the same scope for admission and the native working directory.
+        // DSH groups sessions by the project root. The scheduler tracks each delivery separately.
         const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
@@ -3230,8 +3235,13 @@ export class Operations {
         const sessionMode = this.config.workspaces?.sessionModeForOperation(operationId)
           ?? (rewrite || freshRecovery || freshWriteRetry ? 'new' : 'auto');
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
-        const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
-          : legacyRoot !== job.directory && !rewrite && root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+        const replay = earlier?.uses.some(use => use.operationId === operationId);
+        const inProject = root && dirname(job.directory) === join(root,'drafts');
+        const draftWritePath = replay ? this.config.workspaces?.draftWritePathForOperation(operationId)
+          : writer.kind==='dsh' && inProject && legacyRoot===job.directory ? job.directory : undefined;
+        const cwd = replay && earlier ? this.projectPath(job.project_id, earlier.cwd)
+          : root && (draftWritePath || (legacyRoot !== job.directory && !rewrite && job.directory.startsWith(root + sep)))
+            ? root : job.directory;
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         // A retry still uses the project workspace. Give the writer one path relative to the
         // actual tool working directory instead of asking it to reconstruct a long absolute path.
@@ -3244,6 +3254,10 @@ export class Operations {
         if (job.reason==='explicit_revision_handoff' && (!handedOff || !revision?.report || Buffer.byteLength(handedOff)>64*1024))
           return this.block(job,'没有可继续补交的改稿正文或审稿报告。');
         const baseDigest=handedOff ? contentDigest(handedOff) : undefined;
+        const destination = writer.kind==='dsh' && place
+          ? (freshPlace || '本篇相对路径：' + relative(cwd,job.directory) + '\n')
+            + '本篇的 final.md、sources/ 和 shots/ 都相对于交付目录。不要在项目根目录交稿，不要读写其他稿件。\n\n'
+          : '';
         const writerInput = handedOff ? [
           '请完成这篇公众号改稿的交付。以给出的当前正文为底稿，保留已经成立的修改。',
           '核对审稿意见，改正仍有问题的句子；去掉套话和重复总结，保留事实和必要限定。不要上传、发布或排版。系统会保存你交回的正文，不需要写文件。',
@@ -3251,11 +3265,11 @@ export class Operations {
           '审稿意见：\n'+revision!.report,
           '当前正文：\n'+handedOff,
           '最后只回 JSON：'+JSON.stringify({baseDigest,title:'实际文章标题',markdown:'以 # 标题 开头的完整改稿 Markdown'}),
-        ].join('\n\n') : freshPlace ? freshPlace + prompt : prompt + place;
+        ].join('\n\n') : destination ? destination + prompt + (freshPlace ? '' : place) : freshPlace ? freshPlace + prompt : prompt + place;
         let launchBaseline: string | undefined;
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
-            executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd,
+            executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd, ...(draftWritePath ? {draftWritePath} : {}),
             contextDigest: contentDigest(material), contextSnapshot: material, mode: sessionMode },
           relativePath, prompt: writerInput, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]

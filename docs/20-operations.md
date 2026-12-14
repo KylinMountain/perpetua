@@ -14,7 +14,7 @@ ChannelStrategy 是 Charter 可选版本子配置：账号/渠道、AudienceProf
 
 ## 创作、发布、测量分离
 Content 管理草稿、审核和不可变 ContentRevision；一稿可多 Publication，每个账号/目标/计划动作有独立 intent 与授权。Publication 状态按 04；授权绑定 revision hash、目标账号、时间、策略；修改重新裁决。发布前最终 gate→action intent→外部调用→回执或 unknown。未知先 reconcile，不盲重发；明确未发生且重新授权才可新 intent。撤回/编辑是新动作，不删除历史。人工发布包保留 hash，Owner 回执或平台证据核对后确认。Campaign 组合内容与渠道、预算、受众、护栏、指标；不替代 Publication。
-DSH 写手的新会话归到公众号项目工作区，工作目录仍为本篇目录。旧版桌面若明确拒绝同时指定分组和路径，则仅传工作目录。历史分组不移动。连续重写两篇，核对原生工作区相同且两篇工作目录不同。
+DSH 写手从公众号项目根目录启动。桌面创建新会话时只指定公众号工作区，写手按任务中的相对路径保存正文和素材。原有会话保留原路径。连续交办两篇稿件，核对桌面上同一项目下有两个会话，两个交付目录各有自己的 final.md，根目录没有新增正文。
 
 ### 局部改稿、从原材料重写与重试
 
@@ -45,4 +45,4 @@ capabilities/health/readMetrics/readFeedback/preparePublication/publish/reconcil
 
 ### 同一公众号的并行写稿
 
-在工作台交给秘书两篇独立稿件，或分别从原材料重写。后台写手各自在本篇目录启动，执行额度充足时第二篇可在第一篇仍在写作时开工并交稿。核对两张稿单的写稿时间和各自的 final.md。同一篇仍互斥，项目级审稿或未确认结束的重叠会话会阻止开工。见 [ADR 014](adr/014-draft-writer-scope.md)。
+在工作台交给秘书两篇独立稿件，或分别从原材料重写。后台写手按各自的交付目录调度，执行额度充足时第二篇可在第一篇仍在写作时开工并交稿。核对两张稿单的写稿时间和各自的 final.md。同一篇仍互斥，项目级审稿或未确认结束的重叠会话会阻止开工。见 [ADR 015](adr/015-dsh-writer-root.md) 和 [ADR 014](adr/014-draft-writer-scope.md)。

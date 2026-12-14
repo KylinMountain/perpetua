@@ -5077,9 +5077,9 @@ test('source rewrite refuses an unknown upload and will not accept identical old
 for(const rewrite of [false,true]) test('independent scheduled writers overlap in one project, rewrite='+rewrite, async t=>{
   const gate=Promise.withResolvers(), entered=Promise.withResolvers();
   const calls=[];
-  const {command,operations}=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+  const {command,operations,config,storage}=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
     runWriter:async(agent,dir,prompt,_signal,_record,turn)=>{
-      const n=calls.push({dir,cwd:turn.cwd});
+      const n=calls.push({dir,cwd:turn.cwd,prompt});
       nativeReceipt(agent,turn,'parallel-'+n);
       if(n===(rewrite?3:1)){ entered.resolve(); await gate.promise; }
       await writeFile(join(dir,'final.md'),'# Article '+n+'\n\nBody '+n);
@@ -5101,7 +5101,13 @@ for(const rewrite of [false,true]) test('independent scheduled writers overlap i
     assert.equal(await step(),true);
     assert.equal(calls.length,rewrite?4:2);
     assert.notEqual(calls.at(-2).dir,calls.at(-1).dir);
-    for(const call of calls.slice(-2)) assert.equal(call.cwd,call.dir);
+    const root=config.workspaces.projectDirectory('wechat').path;
+    for(const call of calls.slice(-2)) {
+      assert.equal(call.cwd,root);
+      assert.ok(call.prompt.includes(relative(root,call.dir)));
+      const locks=storage.db.prepare("SELECT resources FROM execution_attempts WHERE domain='editorial'").all();
+      assert.ok(locks.some(row=>JSON.parse(row.resources).some(r=>r.kind==='write_path'&&r.key===call.dir)));
+    }
     assert.equal(await step(),true,'deliver B while A is still writing');
     assert.equal(operations.overview().jobs.find(job=>job.draftId===ids[1]).state,'complete');
     assert.equal(operations.activeDrafts.size,1);
