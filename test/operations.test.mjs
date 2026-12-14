@@ -4988,7 +4988,7 @@ test('source rewrite via control creates a fresh writer context, preserves old f
   const writes = [];
   const run = await setupWithOwnerReview(t, { workspaceRegistry: true, runWriter: async (agent, directory, prompt, _signal, _record, turn) => {
     const index = writes.length;
-    writes.push({ directory, prompt, cwd: turn?.cwd, sessionId: turn?.sessionId });
+    writes.push({ directory, prompt, cwd: turn?.cwd, project:turn?.projectDirectory, sessionId: turn?.sessionId });
     nativeReceipt(agent,turn,'source-rewrite-writer-'+index);
     if (index === 1) {
       await assert.rejects(readFile(join(directory,'final.md')), {code:'ENOENT'});
@@ -5033,6 +5033,7 @@ test('source rewrite via control creates a fresh writer context, preserves old f
   assert.doesNotMatch(writes[1].prompt,/OLD-FROZEN-|选题一|角度一|以现有 final.md 为起点/);
   assert.notEqual(writes[1].directory,writes[0].directory);
   assert.equal(writes[1].cwd,writes[1].directory,'the native writer starts inside the fresh article');
+  assert.equal(writes[1].project,writes[0].cwd);
   assert.equal(writes[1].sessionId,null,'a previous native session is never resumed');
   assert.equal(await readFile(join(writes[0].directory,'old-only.txt'),'utf8'),'旧版独有');
   assert.match((await run.operations.draftText(draftId)).text,/新结构/);
