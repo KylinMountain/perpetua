@@ -40,7 +40,8 @@ test('Owner control imports an aggregate through department reports and secretar
   const dir = await mkdtemp(join(tmpdir(), 'product-operations-'));
   let storage = await Storage.open(join(dir, 'owner.sqlite'));
   t.after(async () => { storage.close(); await rm(dir, { recursive: true, force: true }); });
-  let now = Date.UTC(2026, 11, 10, 1);
+  // With no owner policy the secretary uses the host's local time for its 08:30 digest.
+  let now = new Date(2026, 11, 10, 9).getTime();
   const clock = { now: () => now };
   let g = new Governance(storage, clock);
   project(g, 'trading', true);

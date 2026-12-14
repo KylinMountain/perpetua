@@ -1,3 +1,4 @@
+import { ticketTrashMigration } from './ticket-trash.js';
 import { designWorkMigration, discussionMigration, workshopMigration, workshopReviewMigration } from './design-work-schema.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -1999,6 +2000,23 @@ const migrations = [
   INSERT INTO department_call_limits_next SELECT owner_id,department,daily_limit FROM department_call_limits;
   DROP TABLE department_call_limits;
   ALTER TABLE department_call_limits_next RENAME TO department_call_limits;
+  `,
+  ticketTrashMigration,
+  `
+  CREATE TABLE operations_draft_rewrites (
+    owner_id TEXT NOT NULL,
+    draft_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    prior_directory TEXT NOT NULL,
+    target_directory TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    request_operation_id TEXT,
+    prior_review_rowid INTEGER NOT NULL,
+    prior_manuscript_digest TEXT,
+    PRIMARY KEY(owner_id,draft_id,revision),
+    UNIQUE(owner_id,request_operation_id),
+    FOREIGN KEY(owner_id,draft_id) REFERENCES operations_drafts(owner_id,directive_id) ON DELETE CASCADE
+  ) STRICT;
   `,
 ];
 

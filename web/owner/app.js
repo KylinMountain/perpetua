@@ -38,6 +38,21 @@ const reasons = {
   design_missing_researcher:'缺少独立研究员，请在团队设置中指定。',
   design_agent_unavailable:'参与者的执行工具不可用，请检查工具配置。',
   design_source_conflict:'此请求已经登记，不能覆盖原问题。',
+  unsupported_ticket: '目前只支持删除本机单独生成、未对外上传、没有多版目录的稿单。',
+  draft_not_terminal: '稿单还有运行中或待核对的执行，不能删除。',
+  external_effects_present: '稿单已经尝试过对外上传，请先保留记录；不会删除平台内容。',
+  unsafe_draft_directory: '无法验证这是稿单独占的受管目录，没有移动文件。',
+  shared_draft_directory: '这个目录还被其他稿单或会话使用，不能一起删除。',
+  confirmation_changed: '文件或工单状态变了，请重新核对后确认。',
+  ticket_already_archived: '这张稿单已移入恢复区。',
+  unsafe_quarantine_directory: '恢复区路径不安全，未移动稿件。',
+  archive_path_changed: '原目录或恢复路径已变化，操作需要核对。',
+  archive_move_failed: '未确认文件已移入恢复区。请先核对原目录，不能当作已删除。',
+  draft_rewrite_busy: '原来的写稿、审稿或同步还在处理。等它结束后再重写。',
+  draft_rewrite_unavailable: '当前稿单状态不支持重写，请刷新后核对。',
+  draft_already_public: '这篇已公开发表，不能重写覆盖原稿单。',
+  draft_upload_unknown: '上次上传的结果还未核实，先核对草稿箱。',
+  draft_rewrite_no_source: '没有可用的原始材料，无法从头重写。',
   draft_write_retry_state_changed: '稿单状态或材料已变化；没有提交重试。请核对当前状态。',
   idea_not_closable: '这项研究还在执行，或已经收尾。打开最新状态再看。',
   draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
@@ -2195,6 +2210,52 @@ function renderChannelDrafts(draftId, lifecycle, ready) {
   }
 }
 
+async function trashArticleTicket(ticketKey, draftId) {
+  const session = generation;
+  const path = '/v1/tickets/' + encodeURIComponent(ticketKey) + '/trash';
+  const preview = await request(path);
+  if (session !== generation || selectRoute().draftId !== draftId) return;
+  if (preview.status !== 'ready' || typeof preview.confirmation !== 'string') throw new Error('未能核对这张稿单可删除的产物。');
+  const files = Number.isInteger(preview.files) ? ' · ' + preview.files + ' 个本地文件' : '';
+  approve('删除工单 ' + ticketKey + '「' + preview.title + '」' + files +
+    '？工单会移出工作台，本地产物移入恢复区。不删除任何平台上的草稿或文章。',
+    async () => {
+      const result = await post(path, { confirmation: preview.confirmation });
+      if (result.status !== 'archived') throw new Error('未确认稿单已移入恢复区。');
+      boardState.at = 0;
+      location.hash = '#/ops';
+      return result;
+    });
+}
+
+function renderArticleSessions(sessions) {
+  const target = byId('article-sessions');
+  const card = byId('article-session-card');
+  const rows = [...(sessions ?? [])].sort((a, b) => b.startedAt - a.startedAt);
+  card.hidden = !rows.length;
+  const historyOpen = Boolean(target.querySelector('details[open]'));
+  target.replaceChildren();
+  const display = (session, label) => {
+    const row = entry(label + ' · ' + (agents[session.backend] || session.backend),
+      [(ticketSessionLabels[session.state] || session.state), '开始 ' + date(session.startedAt)].join(' · '));
+    if (session.attempts?.length) row.append(node('p', '稿件版本 ' + session.attempts.join('、'), 'muted'));
+    if (session.nativeSessionId) row.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
+    if (session.reason === 'context_or_backend_changed')
+      row.append(node('p', '执行上下文变化，另开会话；仍属于这张稿单。', 'muted'));
+    return row;
+  };
+  if (!rows.length) return;
+  const active = rows.find(s => s.state === 'busy' || s.state === 'unknown' || s.state === 'prepared') ?? rows[0];
+  target.append(display(active, ['busy', 'unknown', 'prepared'].includes(active.state) ? '当前尝试' : '最近一次'));
+  const prior = rows.filter(item => item !== active);
+  if (prior.length) {
+    const details = node('details');
+    details.open = historyOpen;
+    details.append(node('summary', '历史尝试（' + prior.length + '）'), ...prior.map(s => display(s, '历史')));
+    target.append(details);
+  }
+}
+
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
@@ -2224,6 +2285,22 @@ function renderArticle(draftId) {
   const unavailable = !lifecycle.data;
   const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
   renderChannelDrafts(draftId,lifecycle.data,!status && data?.name === 'final.md' && job?.stage === 'review' && job?.state === 'complete');
+  const attemptActions = byId('article-attempt-actions');
+  attemptActions.replaceChildren();
+  if (!status && !draft?.publicationConfirmedAt && !lifecycle.data?.pendingUploadCheck
+    && (draft?.state === 'written' || draft?.state === 'failed') && ['complete', 'blocked'].includes(job?.state)
+    && lifecycle.data?.publication?.state !== 'publishing') {
+    attemptActions.append(button('从原材料重写', () =>
+      approve('从原材料重写《' + title + '》？不参考现稿或旧审稿报告。旧稿保留，新稿不会自动上传或发表。',
+        () => post('/v1/operations/rewrite-draft', { draftId, ...(Number.isInteger(job.revision) ? { expectedRevision: job.revision } : {}) })), 'secondary small'));
+  }
+  if (lifecycle.data && job?.ticketKey && ['complete', 'blocked'].includes(job.state) && !draftExitPending(job)
+      && !draft?.publicationConfirmedAt && !lifecycle.data.pendingUploadCheck && lifecycle.data.publication?.state !== 'publishing') {
+    attemptActions.append(actionButton('删除稿单和本地产物', () => trashArticleTicket(job.ticketKey, draftId), 'secondary small'));
+  }
+  if (lifecycle.data?.rewrite)
+    attemptActions.append(node('span', '这是从原材料另写的版本，旧稿文件已保留。', 'muted'));
+  renderArticleSessions(lifecycle.data?.sessions);
   const progress = articleProgress(facts);
   byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');

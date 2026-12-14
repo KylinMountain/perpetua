@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dshHeadlessArgs, dshPatch, dshReadOnlyReplyPatch, type Agent, type AgentKind } from './agents.js';
-import { connectDshDesktop, unsupportedDshWorktreeGrouping, type DshDesktop, type DshWorktree, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
+import { connectDshDesktop, DshAdapterUnavailable, dshAdapterUnavailable, unsupportedDshWorktreeGrouping, type DshDesktop, type DshWorktree, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
 import { groupCodexThread } from './codex-project.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
@@ -37,6 +37,11 @@ export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:stri
 
 /** Marks an error raised after the local CLI process closed. Such a failure has a known end; a desktop
  * prompt or an error before close does not, and stays an unknown outcome for its caller. */
+export class DshPresetRefusal extends Error {
+  readonly processExited=true;
+  constructor() { super('DSH 拒绝续接原会话的预设。'); }
+}
+
 export const processExited = (error:unknown):boolean => typeof error==='object' && error!==null && (error as {processExited?:unknown}).processExited===true;
 function markProcessExited(error:unknown) {
   if (typeof error==='object' && error!==null) {
@@ -317,7 +322,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       const childSignal=deadline && signal ? AbortSignal.any([signal,deadline]) : deadline ?? signal;
       let settled=false;
       const child=execFile(agent.bin,args,{cwd:execCwd,...(env?{env}:{}),encoding:'utf8',signal:childSignal,
-        ...(deadline?{}:{timeout}),maxBuffer:outputLimit},(error,rawOutput)=>{
+        ...(deadline?{}:{timeout}),maxBuffer:outputLimit},(error,rawOutput,stderr)=>{
         const output=reviewApiKey?rawOutput.replaceAll(reviewApiKey,'[redacted-review-key]'):rawOutput;
         try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
         // Node can call back on AbortSignal/execFile errors before the child's close event. A request
@@ -331,6 +336,13 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
           // Supervised reviewer errors can include stderr. Do not retain the key in a failure receipt.
           const safeFailure=reviewApiKey&&failure instanceof Error&&failure.message.includes(reviewApiKey)
             ? new Error(failure.message.replaceAll(reviewApiKey,'[redacted-review-key]')) : failure;
+          if (closed && agent.kind==='dsh' && mode==='secretary' && !callbackError && !childSignal?.aborted) {
+            const refusal=/^dsh: session "([^"]+)" runs under agent preset "[\w.-]+", which the one-shot runner does not compose$/.exec(stderr.trim());
+            if (error && requested && !output.trim() && refusal?.[1]===requested)
+              return reject(new DshPresetRefusal());
+            const last=frames(output).at(-1);
+            if (last?.type==='final' && dshAdapterUnavailable(last.reason)) return reject(new DshAdapterUnavailable());
+          }
           if (safeFailure) reject(closed ? markProcessExited(safeFailure) : safeFailure);
           else if (closed) resolve(output);
           else reject(new Error('Agent close not confirmed.'));
