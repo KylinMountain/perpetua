@@ -261,7 +261,7 @@ async function codexQuota(agent: Agent, signal?: AbortSignal): Promise<AgentQuot
 const readQuota: QuotaReader = (agent, signal) => agent.kind === 'claude' ? claudeQuota(agent, signal)
   : agent.kind === 'codex' ? codexQuota(agent, signal) : Promise.resolve(undefined);
 
-export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
+export type AgentRosterConfig = { codexApi?: boolean; bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
   readQuota?: QuotaReader; now?: () => number; skills?: string;
   /** PERPETUA_LOCAL_SLOTS: runs at once never exceed this, whatever the Owner sets. */
   engineeringRunningCap?: number };
@@ -343,12 +343,17 @@ export class AgentRoster {
     return true;
   }
 
+  private subscriptionQuota(kind: string) {
+    return kind !== 'dsh' && !(kind === 'codex' && this.config.codexApi);
+  }
+
   // Quota reads start a CLI process, so they run in the background at most every two minutes and the
   // overview returns the last reading straight away.
   refreshQuotas(force = false, kinds: readonly ('codex' | 'claude')[] = ['claude', 'codex']) {
     const now = this.now();
     const pending: Promise<void>[] = [];
     for (const kind of kinds) {
+      if (!this.subscriptionQuota(kind)) continue;
       const bin = this.config.bins[kind];
       if (!bin) continue;
       const running = this.refreshing.get(kind);
@@ -367,7 +372,7 @@ export class AgentRoster {
   /** A cheap, synchronous guess for choosing between tools: DSH has no quota API; a quota-metered tool
    * looks usable only with a reading on record that is not exhausted. The real check stays checkQuota. */
   looksUsable(kind: AgentKind): boolean {
-    if (kind === 'dsh') return true;
+    if (!this.subscriptionQuota(kind)) return true;
     if (kind === 'codex' && this.now() < this.codexBlockedUntil) return false;
     const reading = this.quotas.get(kind);
     return Boolean(reading && !reading.blocked && reading.windows.length && reading.windows.every(window =>
@@ -375,7 +380,7 @@ export class AgentRoster {
   }
 
   async checkQuota(kind: string, signal?: AbortSignal) {
-    if (kind === 'dsh') return; // No provider quota API. The finite call budget still applies.
+    if (!this.subscriptionQuota(kind)) return;
     if (kind !== 'codex' && kind !== 'claude') throw new Error('未知执行工具');
     let reading: AgentQuota | undefined;
     if (kind === 'codex') {
@@ -411,7 +416,7 @@ export class AgentRoster {
     return {
       agents: agentKinds.map(kind => ({
         kind, label: agentLabels[kind], available: Boolean(this.config.bins[kind]),
-        quota: kind === 'dsh' ? null : this.quotas.get(kind) ?? null, quotaSupported: kind !== 'dsh',
+        quota: kind === 'dsh' ? null : this.quotas.get(kind) ?? null, quotaSupported: this.subscriptionQuota(kind),
         refreshing: this.refreshing.has(kind),
       })),
       roles: (Object.keys(agentRoles) as AgentRole[]).map(role => ({
