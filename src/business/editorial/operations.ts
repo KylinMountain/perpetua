@@ -3292,7 +3292,7 @@ export class Operations {
           admit: (invoke, commitLaunch, prepareLaunch) => departmentCall(this.db,this.ownerId,job!.project_id,'operations.writer',writer.kind,
             undefined,invoke,()=>this.now(),signal,commitLaunch,prepareLaunch),
           invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, writerInput, signal, record,
-            { ...turn, ...this.desktopLabels(job!.project_id, (rewrite ? '从原材料重写：' : job!.revision ? '改稿：' : '写稿：') +
+            { ...turn, projectDirectory: root, ...this.desktopLabels(job!.project_id, (rewrite ? '从原材料重写：' : job!.revision ? '改稿：' : '写稿：') +
               (rewrite ? this.draftLabel(job!.draft_id) : topic.title)) }),
         });
         const packet=z.strictObject({baseDigest:z.string().regex(/^[a-f0-9]{64}$/),title:z.string().trim().min(1).max(160),

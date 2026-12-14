@@ -198,6 +198,11 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
             sid = await desktop.create({workspaceId,cwd});
           } catch (error) {
             if (!unsupportedDshWorktreeGrouping(error)) throw error;
+            // Older desktops cannot group a child cwd. Avoid creating one workspace per article.
+            if (mode==='writer') {
+              workspaceId=undefined;
+              sid=await desktop.create({cwd});
+            }
           }
         }
       }

@@ -393,3 +393,20 @@ test('the live read-only secretary runner uses a fresh headless DSH call and doe
   await assert.rejects(runAgentSession({...req,turn:{sessionId:'original-writable-session'}}),/fresh DSH session/);
   await assert.rejects(runAgentSession({...req,prompt:'Unexpected tools.'}),/意外工具事件/);
 });
+
+test('two DSH articles share one desktop group and retain their own cwd',async t=>{
+  const project=await mkdtemp(join(await realpath(tmpdir()),'perpetua-editorial-'));
+  t.after(()=>rm(project,{recursive:true,force:true}));
+  const targets=[];
+  const desktop={workspaceFor:async path=>{assert.equal(path,project);return 'wechat';},
+    create:async target=>{targets.push(target);return 'writer-'+targets.length;},
+    prompt:async sessionId=>({sessionId,text:'done'})};
+  for(const article of ['first','second']){
+    const cwd=join(project,'drafts',article);await mkdir(cwd,{recursive:true});
+    const {receipt}=await runAgentSession({agent:{kind:'dsh',bin:'unused'},mode:'writer',cwd,prompt:'write',
+      turn:{projectDirectory:project},connectDesktop:async()=>desktop});
+    assert.equal(receipt.nativeWorkspaceId,'wechat');
+    assert.equal(receipt.cwd,cwd);
+    assert.deepEqual(targets.at(-1),{workspaceId:'wechat',cwd});
+  }
+});
