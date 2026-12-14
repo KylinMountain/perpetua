@@ -22,7 +22,7 @@ export type EmployeeStatus = typeof employeeStatuses[number];
 // Every default role is a named colleague, so a new team can meet and take work out of the box.
 // title is the earlier role-title name; untouched profiles that still carry it are renamed once.
 export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; department:EmployeeDepartment; name:string; title?:string; instructions:string }> = [
-  { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
+  { role:'secretary',department:'secretary',name:'Pika',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
   // Sits with the secretary because priorities span every department. Ranks and recommends only.
   { role:'product',department:'secretary',name:'程远',instructions:'跨研发、运营和实验室排定项目优先级，说清为谁做、值不值得、先做什么和不做什么，把老板的想法整理成能执行的需求；只提建议和排序，不派工、不批准，方向与取舍交老板决定。' },
   // Sits with the secretary and comes uninvited: where the time goes versus what it earns, who pays for a new idea.
