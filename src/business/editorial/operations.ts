@@ -2525,29 +2525,6 @@ export class Operations {
       hold(ownerHoldDetail);
       return true;
     }
-    // Historical failures are bound through the exact decision and upload attempt,
-    // including attempts made before the invalid-target hold existed.
-    const invalidTarget = () => this.governance.departmentTransaction(() => {
-      const reason='公众号接口 draft/update 返回 40007，原草稿标识或素材无效。请先核对公众号后台的原草稿和封面素材，已暂停更新。';
-      const changed=this.db.prepare(`UPDATE operations_publications SET state='held',detail=?,finished_at=?
-        WHERE owner_id=? AND draft_id=? AND report_id=? AND state IN ('waiting','publishing')`)
-        .run(reason,this.now(),this.ownerId,row.draft_id,row.report_id);
-      if (changed.changes) this.report(row.project_id,{kind:'blocked',urgency:'now',
-        factKey:'wechat-invalid-target-'+contentDigest(row.report_id).slice(0,32),causationId:row.directive_id,
-        evidenceRefs:[row.draft_id],summary:`《${title}》${reason}`});
-      return true;
-    });
-    if (draftInBox && this.db.prepare(`SELECT 1 FROM operations_upload_attempts a
-      JOIN project_directives x ON x.owner_id=a.owner_id AND x.source_report_id=a.report_id AND x.kind='choose'
-      JOIN department_reports r ON r.owner_id=x.owner_id AND r.project_id=x.project_id
-        AND json_extract(r.body,'$.causationId')=x.directive_id
-      WHERE a.owner_id=? AND a.draft_id=? AND a.expected_account_id=? AND a.expected_media_id=?
-        AND json_extract(r.body,'$.evidenceRefs[0]')=a.draft_id
-        AND (r.fact_key LIKE 'wechat-invalid-target-%' OR
-          (r.fact_key='wechat-publish-'||substr(a.draft_id,1,32)
-           AND instr(json_extract(r.body,'$.summary'),'次推送公众号草稿箱没成功：公众号接口 draft/update 返回 40007：')>0))
-        AND a.started_at>=coalesce(?,0) LIMIT 1`)
-      .get(this.ownerId,row.draft_id,row.uploaded_account_id,draftInBox,row.uploaded_at)) return invalidTarget();
     const orphan=this.db.prepare(`SELECT l.report_id FROM operations_late_upload_receipts l
       WHERE l.owner_id=? AND l.draft_id=? AND l.report_id<>? AND NOT EXISTS(
         SELECT 1 FROM operations_upload_reconciliations r WHERE r.owner_id=l.owner_id AND r.draft_id=l.draft_id AND r.report_id=l.report_id)`)
@@ -2637,8 +2614,6 @@ export class Operations {
       }
       if (error instanceof PublicationOutcomeUnknown) return this.holdUnconfirmedUpload(row.draft_id,row.project_id,row.report_id,title);
       if (signal?.aborted) throw error;
-      if (draftInBox && error instanceof Error && /^公众号接口 draft\/update 返回 40007[：:]/.test(error.message))
-        return invalidTarget();
       return fail(String((error as Error).message ?? error).slice(0,300),host.alias,digest,host.accountId);
     } finally { this.activeDrafts.delete(row.draft_id); }
     // Once the remote receipt exists, only report delivery is retryable. A rewritten article replaces the draft it
