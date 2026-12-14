@@ -1207,6 +1207,14 @@ test('a decision that needs the Owner now is put to him in conversation, and his
   assert.deepEqual(kernel.projectDirectives('owner', 'alpha').map(item => [item.kind, item.payload.optionId]), [['choose', 'publish']]);
 });
 
+test('a DSH session recorded under another agent preset counts as no longer resumable', async () => {
+  const { nativeSessionUnusable } = await import('../dist/core/secretary-agent.js');
+  assert.equal(nativeSessionUnusable('Command failed: dsh --json --session-id session-a\ndsh: session "session-a" runs under agent preset "ptc", which the one-shot runner does not compose'), true);
+  assert.equal(nativeSessionUnusable('dsh: session "session-a" not found'), true);
+  assert.equal(nativeSessionUnusable('rate limited, retry later'), false);
+  assert.equal(nativeSessionUnusable('agent preset "ptc" selected'), false);
+});
+
 test('while the Owner has the secretary session open elsewhere, her turns wait instead of starting another session', async t => {
   const { storage, secretary, clock, turns, replies } = await setup(t);
   secretary.say('你好');
@@ -2084,12 +2092,4 @@ test('a terminal secretary local idea action does not claim a delegation when it
   const {reply,actions}=secretary.messages(1,id)[0];
   assert.doesNotMatch(reply,/交代下去|派给|派单|工单/);
   assert.ok(actions.some(action=>action.type==='idea'&&action.status==='done'));
-});
-
-test('a DSH session recorded under another agent preset counts as no longer resumable', async () => {
-  const { nativeSessionUnusable } = await import('../dist/core/secretary-agent.js');
-  assert.equal(nativeSessionUnusable('Command failed: dsh --json --session-id session-a\ndsh: session "session-a" runs under agent preset "ptc", which the one-shot runner does not compose'), true);
-  assert.equal(nativeSessionUnusable('dsh: session "session-a" not found'), true);
-  assert.equal(nativeSessionUnusable('rate limited, retry later'), false);
-  assert.equal(nativeSessionUnusable('agent preset "ptc" selected'), false);
 });
