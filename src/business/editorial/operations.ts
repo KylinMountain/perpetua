@@ -299,6 +299,7 @@ function sourceRewritePrompt(input: { note?: string | null; originalWords?: stri
   return [
     '老板要求从原始材料重写。不要查找或引用旧稿、旧提纲、旧审稿意见或旧图，也不要沿用旧稿角度。',
     '先读下列原始材料，再自行选择能成立的角度和结构。打不开材料就报告缺口，不要凭空写。',
+    '只写这一张稿单。要求提到多个选题时，以本单原始材料为准，只写与本单对应的主题，其他篇不并入正文。无法确定对应关系时报告缺口。',
     input.note ? '这次要求：' + input.note : '',
     input.originalWords ? '原始口述材料：\n' + input.originalWords : '',
     ...input.urls.map(url => '原始链接：' + url),
@@ -3907,18 +3908,26 @@ export class Operations {
   }
 
   /** The Owner read the review (or the article) and asked for a revision, in his own words or none. */
-  reviseDraft(raw: unknown) {
-    const { draftId, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
+  reviseDraft(raw: unknown, refused?: (reason:string)=>void) {
+    const { draftId: given, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
+    const draftId = new TicketIndex(this.db,this.ownerId).recordId('draft',given);
+    const reject = (why:string) => { refused?.(why); return false; };
     const job = this.job(draftId);
-    if (!job || !this.draftEligible(job) || this.uploadNeedsReconciliation(draftId)
-      || this.activeDrafts.has(draftId) || !['complete', 'blocked'].includes(job.state)) return false;
-    if (this.config.workspaces?.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown')) return false;
+    if (!job) return reject('找不到这张稿单，请核对 WW 单号。');
+    if (!this.draftEligible(job)) return reject('项目暂停、稿单已撤销或来源已变更，请核对稿单状态。');
+    if (this.uploadNeedsReconciliation(draftId)) return reject('上次上传结果未确认，请先核对草稿箱。');
+    const localHandoff = job.stage==='review' && job.state==='pending'
+      && (job.reason==='writer_handoff' || job.reason==='revision_finalization');
+    if (this.activeDrafts.has(draftId) || (!localHandoff && !['complete','blocked'].includes(job.state)))
+      return reject('稿单仍在' + (job.stage==='write'?'写稿':'审稿') + '流程中，请等本轮结束。');
+    if (this.hasUnconfirmedDraftExit(draftId)) return reject('上一轮执行尚未确认结束。');
     // Being in the 草稿箱 is not being published: the article can still be rewritten and pushed over that draft.
     // An upload in flight cannot be revised, and neither can an article that already went out to readers.
-    if (this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state='publishing'").get(this.ownerId, draftId)) return false;
-    if (this.isPublicDraft(draftId)) return false;
+    if (this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state='publishing'").get(this.ownerId, draftId)) return reject('正在上传草稿箱。');
+    if (this.isPublicDraft(draftId)) return reject('文章已公开发表。');
     const draft = this.db.prepare('SELECT state FROM operations_drafts WHERE owner_id=? AND directive_id=?').get(this.ownerId, draftId);
-    if (draft?.state !== 'written' || (!note && !this.hasReview(draftId))) return false;
+    if (draft?.state !== 'written') return reject('当前版本还没有已交付的正文。');
+    if (!note && !this.hasReview(draftId)) return reject('当前版本没有审稿报告，请用 --note 带上具体改法。');
     return this.governance.departmentTransaction(() => {
       this.db.prepare(`UPDATE operations_draft_jobs SET stage='write',state='pending',reason='owner_revision',retry_at=NULL,
         revision=revision+1,owner_note=?,updated_at=? WHERE owner_id=? AND draft_id=?`).run(note ?? null, this.now(), this.ownerId, draftId);

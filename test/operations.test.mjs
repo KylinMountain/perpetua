@@ -4971,6 +4971,16 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   assert.equal((await call(route+'?platform=juejin')).status,409);
 });
 
+test('internal draft id accepts edits after writing before a delayed local handoff',async t=>{
+  const {operations,storage}=await setup(t);
+  const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/finished'],title:'Draft'});
+  await operations.writeChosenDrafts(undefined,{separateRecoveryAndReview:true});
+  const db=storage.db;
+  db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',reason='writer_handoff' WHERE draft_id=?").run(draftId);
+  assert.equal(operations.reviseDraft({draftId,note:'只改标题'}),true);
+  assert.equal(operations.reviseDraft({draftId,note:'只改标题'}),false);
+});
+
 test('source rewrite via control creates a fresh writer context, preserves old files and never uses the old review', async t => {
   const writes = [];
   const run = await setupWithOwnerReview(t, { workspaceRegistry: true, runWriter: async (agent, directory, prompt, _signal, _record, turn) => {
@@ -5015,6 +5025,7 @@ test('source rewrite via control creates a fresh writer context, preserves old f
   assert.equal(await run.operations.writeChosenDrafts(),true);
   assert.match(writes[1].prompt,/从原始材料重写/);
   assert.match(writes[1].prompt,/这次请聚焦证据/);
+  assert.match(writes[1].prompt,/以本单原始材料为准/);
   assert.match(writes[1].prompt,/https:\/\/example\.com\/source-rewrite/);
   assert.doesNotMatch(writes[1].prompt,/OLD-FROZEN-|选题一|角度一|以现有 final.md 为起点/);
   assert.notEqual(writes[1].directory,writes[0].directory);
@@ -5026,7 +5037,10 @@ test('source rewrite via control creates a fresh writer context, preserves old f
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/已从原材料重写/);
   assert.equal(run.operations.draftLifecycle(draftId).review,null);
   assert.equal(run.operations.reviseDraft({draftId}),false,'an old review cannot qualify a new revision by itself');
-  assert.equal(run.operations.reviseDraft({draftId,note:'缩短新稿的结尾'}),true);
+  let refusal;
+  assert.equal(run.operations.reviseDraft({draftId:ticket},why=>{refusal=why;}),false);
+  assert.match(refusal,/没有审稿报告/);
+  assert.equal(run.operations.reviseDraft({draftId:ticket,note:'缩短新稿的结尾'}),true);
   await run.operations.writeChosenDrafts();
   assert.match(writes[2].prompt,/缩短新稿的结尾/);
   assert.doesNotMatch(writes[2].prompt,/OLD-FROZEN-REVIEW/);
