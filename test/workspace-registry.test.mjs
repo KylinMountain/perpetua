@@ -756,3 +756,35 @@ test('native workspace identity, DSH checkpoint, and actual prompt activity are 
   assert.equal(f.registry.recordNativeActivity(session.id,input.operationId),false,'late callback cannot resurrect an unknown attempt');
   assert.equal(f.registry.beginSession(input).status,'waiting');
 });
+
+test('DSH writers at project root lock only the registered destination of their own draft',async t=>{
+  const f=await fixture(t),db=f.storage.db,projectId='content';
+  await f.project(projectId,'content');
+  const root=f.registry.projectDirectory(projectId).path;
+  const writer=async id=>{
+    const draftWritePath=join(root,'drafts',id);
+    await mkdir(draftWritePath,{recursive:true});
+    f.registry.registerExecutionDirectory({projectId,path:draftWritePath,purpose:'draft'});
+    db.prepare("INSERT INTO operations_drafts VALUES ('owner',?,?,'report','option','failed',?,1,NULL,'pending')")
+      .run(projectId,id,draftWritePath);
+    return f.input(projectId,root,{employeeId:f.person('editor'),backend:'dsh',taskRef:'draft:'+id,
+      operationId:'operations-writer:'+id+':0:abc',draftWritePath});
+  };
+  const first=await writer('one'),second=await writer('two');
+  for(const change of [{draftWritePath:second.draftWritePath},{draftWritePath:root},{backend:'codex'},
+    {operationId:'operations-review:one'},{cwd:first.draftWritePath}])
+    denied(f.registry.beginSession({...first,...change}),'invalid_draft_write_path');
+  for(const input of [first,second]) {
+    const {session}=ready(f.registry.beginSession(input));
+    assert.equal(session.cwd,root);
+    assert.equal(f.registry.draftWritePathForOperation(input.operationId),input.draftWritePath);
+    ready(f.registry.markLaunching(session.id,{operationId:input.operationId}));
+    const {resources}=db.prepare('SELECT resources FROM execution_attempts WHERE operation_id=?').get(input.operationId);
+    assert.equal(JSON.parse(resources).find(resource=>resource.kind==='write_path').key,input.draftWritePath);
+  }
+  const third=await writer('three');
+  const {session}=ready(f.registry.beginSession(third));
+  const launch=f.registry.prepareLaunch(session.id,third.operationId);
+  db.prepare("UPDATE operations_drafts SET directory=? WHERE directive_id='three'").run(first.draftWritePath);
+  denied(launch(),'invalid_draft_write_path');
+});
