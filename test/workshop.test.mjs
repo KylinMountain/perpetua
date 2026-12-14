@@ -262,7 +262,7 @@ test('each person follows their own department step for a tool until their profi
   const steps={engineering:'codex','operations.writer':'dsh','operations.reviewer':'claude','operations.topics':'dsh',lab:'claude',secretary:'dsh'};
   const f=await fixture(t,()=>assert.fail('no call'),(preferred,role)=>({kind:preferred ?? steps[employeeAgentStep[role] ?? 'engineering'],bin:'fixture'}));
   const kinds=Object.fromEntries(f.service.roster().people.map(p=>[p.name,p.kind]));
-  assert.deepEqual(kinds,{秘书:'dsh',程远:'dsh',周衡:'dsh',陈墨:'codex',小乔:'codex',林晓:'dsh',许言:'claude',方宁:'dsh',阿禾:'claude',江屿:'dsh'});
+  assert.deepEqual(kinds,{Pika:'dsh',程远:'dsh',周衡:'dsh',陈墨:'codex',小乔:'codex',林晓:'dsh',许言:'claude',方宁:'dsh',阿禾:'claude',江屿:'dsh'});
 });
 
 test('a seat with nothing new passes, and a late speaker reads a slimmed record while the host reads everything',async t=>{
