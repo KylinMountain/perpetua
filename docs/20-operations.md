@@ -40,3 +40,7 @@ capabilities/health/readMetrics/readFeedback/preparePublication/publish/reconcil
 公众号读侧采用 `getarticletotaldetail` 的文章 ID 和发布日期，每次请求一天。逐日记录覆盖从发表至统计日的累计区间，阅读人数、点赞、分享、留言和收藏等保留官方口径。Owner 可调度指定日期范围的后台补拉，快照与进度同事务，重启从首个未完成日期继续。诊断通过同账号先期文章及 Owner 提供的受众证据比较同龄累计阅读人数，记录缺失、延迟和未成熟窗口。真实账号验收及滚动追加日期仍待受控试点。[官方统计口径](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
 
 集成构建使用 v40。公众号 v38／v39 和 Codex 对账预览版的 v38 均可升级。守护进程通过表结构区分两个 v38，并在事务内补齐所缺迁移。原财务关联、补拉进度和快照保留。文件数据库在迁移前会生成备份。
+
+### 同一公众号的并行写稿
+
+在工作台交给秘书两篇独立稿件，或分别从原材料重写。后台写手各自在本篇目录启动，执行额度充足时第二篇可在第一篇仍在写作时开工并交稿。核对两张稿单的写稿时间和各自的 final.md。同一篇仍互斥，项目级审稿或未确认结束的重叠会话会阻止开工。见 [ADR 014](adr/014-draft-writer-scope.md)。
