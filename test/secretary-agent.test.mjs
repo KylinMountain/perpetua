@@ -1111,6 +1111,26 @@ test('disabled notifications are explicitly suppressed without invoking a succes
   assert.equal(calls, 0);
 });
 
+test('draft instructions and negative findings stay visible without a success claim',async t=>{
+  const {secretary,replies}=await setup(t);
+  for (const text of ['我没在公众号草稿箱里看到，暂时无法确认。','请在公众号草稿箱里核对封面。','已确认没有上传到公众号草稿箱。']) {
+    const id=secretary.say('核对一下草稿');
+    replies.push(text);
+    await secretary.answerNext();
+    assert.equal(secretary.messages(1,id)[0].reply,text);
+  }
+});
+
+test('unsupported collective WeChat upload claims are replaced with a receipt check',async t=>{
+  const {secretary,replies}=await setup(t);
+  for (const claim of ['第一篇未上传但第二篇已推入公众号草稿箱。','两篇均已推入公众号草稿箱。','两篇都已推到公众号草稿箱，当前状态已确认。','两篇都已经排版并推到公众号草稿箱。','两篇都已经在公众号草稿箱了。']) {
+    const id=secretary.say('我在后台没看到，确认一下');
+    replies.push(claim);
+    await secretary.answerNext();
+    assert.match(secretary.messages(1,id)[0].reply,/无法逐篇确认/);
+  }
+});
+
 test('the secretary is reached over the control API', async t => {
   const { storage, kernel, secretary, replies, clock, report, workspace } = await setup(t);
   const server = controlServer(kernel, { ownerId: 'owner', token: 'loopback-secretary', secretary, now: () => clock.value });
