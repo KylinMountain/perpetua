@@ -2085,3 +2085,13 @@ test('a terminal secretary local idea action does not claim a delegation when it
   assert.doesNotMatch(reply,/交代下去|派给|派单|工单/);
   assert.ok(actions.some(action=>action.type==='idea'&&action.status==='done'));
 });
+
+test('unsupported collective WeChat upload claims are replaced with a receipt check',async t=>{
+  const {secretary,replies}=await setup(t);
+  for (const claim of ['两篇都已推到公众号草稿箱，当前状态已确认。','两篇都已经排版并推到公众号草稿箱。','两篇都已经在公众号草稿箱了。']) {
+    const id=secretary.say('我在后台没看到，确认一下');
+    replies.push(claim);
+    await secretary.answerNext();
+    assert.match(secretary.messages(1,id)[0].reply,/无法逐篇确认/);
+  }
+});

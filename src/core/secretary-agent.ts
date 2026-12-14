@@ -2535,6 +2535,31 @@ export class SecretaryAgent {
     return {recordId,state:String(core.state),ticketKey:new TicketIndex(this.db,this.ownerId).forRecord('engineering',recordId)?.key};
   }
 
+  private verifyDraftReply(reply:string, words:string) {
+    // Never turn a model's aggregate claim into evidence for an unnamed article.
+    const draftClaim=/(?:已|都|成功|完成|现在|确认|均).{0,32}(?:推到|推送|上传|在|进|存入|同步|保存|写入).{0,12}草稿箱|(?:已经|都|均)?在(?:公众号)?草稿箱(?:里|中|了|，等你群发)|(?:推到|进了|存入)公众号草稿箱了/u;
+    const uploadClaim=/(?:上传|推送|推到公众号|进草稿箱|存入草稿箱)(?:已|都|全部|均)?(?:完成|成功|好了|完毕)|(?:已|已经)(?:成功)?(?:上传|推送)(?:了|到公众号|[。！!，,]|$)/u;
+    if (!draftClaim.test(reply) && !(uploadClaim.test(reply) && /公众号|草稿箱|稿件|篇|[A-Z]{2,5}-\d{5,}/i.test(words+reply))) return reply;
+    const keys=[...new Set((words+'\n'+reply).toUpperCase().match(/\b[A-Z]{2,5}-\d{5,}\b/g) ?? [])];
+    const lines:string[]=[];
+    for (const key of keys.slice(0,20)) {
+      const ticket=new TicketIndex(this.db,this.ownerId).get(key);
+      if (ticket?.recordKind!=='draft') { lines.push(key+' · 未找到对应稿单'); continue; }
+      const receipt=this.db.prepare(`SELECT p.state,p.uploaded_revision,j.revision,p.media_id,p.uploaded_account_id,
+          p.uploaded_report_id,p.detail FROM operations_draft_jobs j
+        LEFT JOIN operations_publications p ON p.owner_id=j.owner_id AND p.draft_id=j.draft_id
+        WHERE j.owner_id=? AND j.draft_id=?`).get(this.ownerId,ticket.recordId);
+      const confirmed=receipt?.state==='published' && receipt.uploaded_revision===receipt.revision &&
+        receipt.media_id && receipt.uploaded_account_id && receipt.uploaded_report_id;
+      const status=confirmed ? '当前版本有公众号草稿箱上传回执' :
+        receipt?.state==='publishing' ? '正在上传，等待回执' :
+        String(receipt?.detail).includes('draft/update 返回 40007') ? '更新失败（40007），请核对原草稿和封面素材' :
+        '当前版本没有可核验的上传成功回执';
+      lines.push(key+' · '+status);
+    }
+    return lines.length ? lines.join('\n') : '暂时无法逐篇确认公众号草稿箱的上传结果。请提供稿单号，我会逐篇核对。';
+  }
+
   private handleLocalMessage(id: string, words: string) {
     if (localStatusRequests.some(text => text === words)) return this.answerLocalStatus(id);
     if (/^\/(?:派单状态|work-status)(?:\s|$)/i.test(words)) {
@@ -3181,7 +3206,8 @@ export class SecretaryAgent {
           WHERE owner_id=? AND id=? AND origin='owner' AND state='thinking')`).run(operationId,this.ownerId,id,
             claimOperationId,this.messageScopeKey(id),this.ownerId,id);
       if (!claim.changes) return false;
-      if (reply) this.answerLocalMessage(id,reply);
+      if (reply) this.answerLocalMessage(id,this.verifyDraftReply(reply,String(
+        this.db.prepare('SELECT text FROM secretary_messages WHERE owner_id=? AND id=?').get(this.ownerId,id)?.text ?? '')));
       return true;
     });
   }
@@ -3491,7 +3517,8 @@ export class SecretaryAgent {
       }
       // Older sessions may still answer with the former {"reply":…} object; only its words are kept.
       const parsed = answer.safeParse(jsonObject(text));
-      finish('answered', parsed.success ? parsed.data.reply : text.trim().slice(0, 8000) || '（秘书没有说话）', performed);
+      const reply=parsed.success ? parsed.data.reply : text.trim().slice(0,8000) || '（秘书没有说话）';
+      finish('answered', this.verifyDraftReply(reply,words), performed);
       return true;
       } finally {
         this.activeMessageIds = [];
@@ -3614,6 +3641,7 @@ export class SecretaryAgent {
         // Record the questions in the same transaction as the actual message,
         // so a brief's one-word answer still names the version Owner saw.
         if (displayed) {
+          displayed=this.verifyDraftReply(displayed,'');
           const messageId = randomUUID();
           this.db.prepare(`INSERT INTO secretary_messages(owner_id,id,created_at,text,state,reply,answered_at,origin)
             VALUES (?,?,?,?,'answered',?,?,'event')`).run(this.ownerId,messageId,now,
