@@ -4971,6 +4971,16 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   assert.equal((await call(route+'?platform=juejin')).status,409);
 });
 
+test('internal draft id accepts edits after writing before a delayed local handoff',async t=>{
+  const {operations,storage}=await setup(t);
+  const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/finished'],title:'Draft'});
+  await operations.writeChosenDrafts(undefined,{separateRecoveryAndReview:true});
+  const db=storage.db;
+  db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',reason='writer_handoff' WHERE draft_id=?").run(draftId);
+  assert.equal(operations.reviseDraft({draftId,note:'只改标题'}),true);
+  assert.equal(operations.reviseDraft({draftId,note:'只改标题'}),false);
+});
+
 test('source rewrite via control creates a fresh writer context, preserves old files and never uses the old review', async t => {
   const writes = [];
   const run = await setupWithOwnerReview(t, { workspaceRegistry: true, runWriter: async (agent, directory, prompt, _signal, _record, turn) => {

@@ -3916,7 +3916,9 @@ export class Operations {
     if (!job) return reject('找不到这张稿单，请核对 WW 单号。');
     if (!this.draftEligible(job)) return reject('项目暂停、稿单已撤销或来源已变更，请核对稿单状态。');
     if (this.uploadNeedsReconciliation(draftId)) return reject('上次上传结果未确认，请先核对草稿箱。');
-    if (this.activeDrafts.has(draftId) || !['complete','blocked'].includes(job.state))
+    const localHandoff = job.stage==='review' && job.state==='pending'
+      && (job.reason==='writer_handoff' || job.reason==='revision_finalization');
+    if (this.activeDrafts.has(draftId) || (!localHandoff && !['complete','blocked'].includes(job.state)))
       return reject('稿单仍在' + (job.stage==='write'?'写稿':'审稿') + '流程中，请等本轮结束。');
     if (this.hasUnconfirmedDraftExit(draftId)) return reject('上一轮执行尚未确认结束。');
     // Being in the 草稿箱 is not being published: the article can still be rewritten and pushed over that draft.
