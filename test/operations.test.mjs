@@ -4921,3 +4921,88 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   await writeFile(final,article+'\n![escape](../../outside.png)\n');
   assert.equal((await call(route+'?platform=juejin')).status,409);
 });
+
+test('source rewrite via control creates a fresh writer context, preserves old files and never uses the old review', async t => {
+  const writes = [];
+  const run = await setupWithOwnerReview(t, { workspaceRegistry: true, runWriter: async (agent, directory, prompt, _signal, _record, turn) => {
+    const index = writes.length;
+    writes.push({ directory, prompt, cwd: turn?.cwd, sessionId: turn?.sessionId });
+    nativeReceipt(agent,turn,'source-rewrite-writer-'+index);
+    if (index === 1) {
+      await assert.rejects(readFile(join(directory,'final.md')), {code:'ENOENT'});
+      await assert.rejects(readFile(join(directory,'old-only.txt')), {code:'ENOENT'});
+    }
+    await writeFile(join(directory,'final.md'),index ? '# 新结构：别复用旧稿\n新正文。' : '# OLD-FROZEN-PROSE\n旧正文从此不应出现在重写输入。');
+    if (!index) await writeFile(join(directory,'old-only.txt'),'旧版独有');
+    return '{}';
+  }, runReviewer: async (_agent,prompt,_signal,_record,turn) => {
+    nativeReceipt(_agent,turn,'source-rewrite-review');
+    return reviewResult(reviewPackage(prompt),'## 审稿报告\n\n- OLD-FROZEN-REVIEW 对旧文的意见。\n- 第二条也不能用于重写。');
+  }});
+  assert.equal(run.command('ActivateCharter',{purpose:'Verify source rewrite',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const accepted=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source-rewrite'],
+    title:'选题一',angle:'角度一'});
+  assert.equal(accepted.status,'accepted');
+  await run.operations.writeChosenDrafts();
+  const draftId=accepted.draftId;
+  const scope=new TicketIndex(run.storage.db,'owner');
+  const ticket=scope.forRecord('draft',draftId).key;
+  assert.ok(run.operations.draftLifecycle(draftId).review);
+  const server=controlServer(run.kernel,{ownerId:'owner',token:'rewrite-test',operations:run.operations});
+  server.listen(0,'127.0.0.1'); await once(server,'listening'); t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const url='http://127.0.0.1:'+server.address().port;
+  const begin = async (expectedRevision,token='rewrite-test') => {
+    const response=await fetch(url+'/v1/operations/rewrite-draft',{method:'POST',
+      headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify({draftId:ticket,note:'这次请聚焦证据，不继承原结构。',expectedRevision})});
+    return {status:response.status,body:await response.json()};
+  };
+  assert.equal((await begin(0,'invalid-token')).status,401);
+  assert.equal((await begin(7)).body.error,'draft_version_changed');
+  assert.deepEqual(await begin(0),{status:200,body:{ok:true,draftId,revision:1}});
+  assert.equal((await begin(1)).body.error,'draft_rewrite_busy');
+  assert.equal(run.operations.draftLifecycle(draftId).review,null,'old review is not the current result');
+  assert.equal(await run.operations.writeChosenDrafts(),true);
+  assert.match(writes[1].prompt,/从原始材料重写/);
+  assert.match(writes[1].prompt,/这次请聚焦证据/);
+  assert.match(writes[1].prompt,/https:\/\/example\.com\/source-rewrite/);
+  assert.doesNotMatch(writes[1].prompt,/OLD-FROZEN-|选题一|角度一|以现有 final.md 为起点/);
+  assert.notEqual(writes[1].directory,writes[0].directory);
+  assert.equal(writes[1].cwd,writes[1].directory,'the native writer starts inside the fresh article');
+  assert.equal(writes[1].sessionId,null,'a previous native session is never resumed');
+  assert.equal(await readFile(join(writes[0].directory,'old-only.txt'),'utf8'),'旧版独有');
+  assert.match((await run.operations.draftText(draftId)).text,/新结构/);
+  assert.equal(scope.forRecord('draft',draftId).key,ticket,'no duplicate ticket');
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/已从原材料重写/);
+  assert.equal(run.operations.draftLifecycle(draftId).review,null);
+  assert.equal(run.operations.reviseDraft({draftId}),false,'an old review cannot qualify a new revision by itself');
+  assert.equal(run.operations.reviseDraft({draftId,note:'缩短新稿的结尾'}),true);
+  await run.operations.writeChosenDrafts();
+  assert.match(writes[2].prompt,/缩短新稿的结尾/);
+  assert.doesNotMatch(writes[2].prompt,/OLD-FROZEN-REVIEW/);
+
+});
+
+test('source rewrite refuses an unknown upload and will not accept identical old prose', async t => {
+  const run=await setup(t,{runWriter:async (_agent,directory) => {
+    await writeFile(join(directory,'final.md'),'# 同一篇\n\n旧正文');
+    return '{"title":"同一篇"}';
+  }});
+  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  assert.equal(run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1').verdict,'allow');
+  await run.operations.writeChosenDrafts();
+  const draftId=run.operations.drafts()[0].directiveId;
+  run.storage.db.prepare("UPDATE operations_publications SET state='failed',detail='upload_outcome_unknown' WHERE draft_id=?").run(draftId);
+  assert.equal(run.operations.rewriteDraft({draftId}).error,'draft_upload_unknown');
+  run.storage.db.prepare("UPDATE operations_publications SET state='waiting',detail=NULL WHERE draft_id=?").run(draftId);
+  assert.equal(run.operations.rewriteDraft({draftId}).ok,true);
+  await run.operations.writeChosenDrafts();
+  const result=run.operations.draftLifecycle(draftId);
+  assert.equal(result.job.state,'blocked');
+  assert.equal(result.job.reason,'revision_unchanged');
+  assert.deepEqual(result.rewrite, {priorRetained:true});
+  const {prior_directory}=run.storage.db.prepare('SELECT prior_directory FROM operations_draft_rewrites WHERE draft_id=?').get(draftId);
+  assert.equal(await readFile(join(prior_directory,'final.md'),'utf8'),'# 同一篇\n\n旧正文');
+  assert.notEqual(run.operations.overview().publications[0].state,'waiting');
+});

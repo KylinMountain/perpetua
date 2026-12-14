@@ -112,6 +112,7 @@ export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
+  ticketTrash?: import('./ticket-trash.js').TicketTrash;
   delivery?: EngineeringDelivery;
   exploration?: IdeaExploration;
   rootProjects?: RootProjects;
@@ -529,6 +530,15 @@ export function controlServer(governance: Governance, config: {
         await agents().refreshQuotas(true);
         return json(response, 200, agents().overview());
       }
+      if (request.method === 'GET' && url.pathname === '/v1/tickets/trash' && config.ticketTrash)
+        return json(response, 200, {pending:config.ticketTrash.pending()});
+      const trash = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})\/trash$/.exec(url.pathname);
+      if (trash && config.ticketTrash && (request.method === 'GET' || request.method === 'POST')) {
+        const result = request.method === 'GET' ? config.ticketTrash.preview(trash[1]!)
+          : config.ticketTrash.archive(trash[1]!, z.strictObject({confirmation:z.string().regex(/^[0-9a-f]{64}$/)})
+            .parse(await body(request)).confirmation);
+        return json(response, result.status !== 'denied' ? 200 : result.reason === 'ticket_not_found' ? 404 : 409, result);
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/publish-host') {
         const data = publishHostRequest.parse(await body(request));
         const result = operations().setPublishHost(data.projectId, data.host, data.accountId);
@@ -549,6 +559,10 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/operations/window') {
         const ok = operations().followup.record(await body(request));
         return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/rewrite-draft') {
+        const result = operations().rewriteDraft(await body(request));
+        return json(response, result.ok ? 200 : 409, result);
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
         const { draftId, checked, expectedStoppedWriteUpdatedAt } = z.strictObject({
@@ -773,6 +787,7 @@ export function controlServer(governance: Governance, config: {
         }
         const ticket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})$/.exec(url.pathname);
         if (ticket) {
+          if (config.ticketTrash?.removed(ticket[1]!)) return json(response, 404, {error:'ticket_not_found'});
           const detail = delivery().ticketDetail(ticket[1]!);
           return detail ? json(response, 200, detail) : json(response, 404, { error: 'ticket_not_found' });
         }
