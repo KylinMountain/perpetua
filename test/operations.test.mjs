@@ -2428,6 +2428,55 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(run.operations.reviseDraft({draftId}),true,'he can ask for another round after reading it');
 });
 
+test('an invalid WeChat update is held across revisions without retrying the stale target', async t => {
+  const published = [];
+  let upload = { mediaId: 'box-1', images: 2 };
+  const writerPrompts = [];
+  let writeCalls = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
+    writerPrompts.push(prompt); writeCalls++;
+    await writeFile(join(directory, 'final.md'), '# 第 ' + writeCalls + ' 版正文');
+    await writeFile(join(directory, 'final.wx.html'), '<p>第 ' + writeCalls + ' 版正文</p>');
+    return '{"title":"第 ' + writeCalls + ' 版标题"}';
+  }, runPublish: async (host, directory, article) => { published.push({host,article});
+    if (article.updateMediaId) throw new Error('公众号接口 draft/update 返回 40007：invalid media_id');
+    return upload; } });
+  run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
+  assert.equal(run.operations.setPublishHost('wechat','aliyun',fixturePublishAccount), 'ok');
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.drafts()[0].directiveId;
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  const box = () => run.operations.overview().publications[0];
+  assert.deepEqual([box().state, box().mediaId, box().uploadedRevision, published[0].article.updateMediaId],
+    ['published', 'box-1', 0, undefined], 'the first push creates the draft');
+
+  // 草稿箱 != 发布：他看过之后还能改结构、换标题。
+  assert.equal(run.operations.reviseDraft({ draftId, note: '标题改成《一个 PR 一夜评审了五十多轮》，结构按他追问的顺序重排' }), true);
+  assert.deepEqual([run.operations.drafts()[0].status, run.operations.drafts()[0].statusNote], ['todo', '等改稿']);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.match(writerPrompts[1], /标题改成《一个 PR 一夜评审了五十多轮》/);
+  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
+    /《第 2 版标题》改好了.*确认推到草稿箱/);
+  assert.equal(box().state, 'waiting', 'the new version comes back as an upload decision, not a permanent block');
+
+
+  const publish=async()=>{
+    assert.equal(run.choose(run.kernel.departmentReports('owner',0).at(-1).reportId,'publish').verdict,'allow');
+    assert.equal(await run.operations.publishApproved(),true);
+    assert.equal(box().state,'held');
+    assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/40007/);
+    assert.equal(box().mediaId,'box-1');
+    assert.equal(published.length,2);
+  };
+  await publish();
+  assert.equal(run.operations.reviseDraft({draftId,note:'调整标题'}),true);
+  await run.operations.writeChosenDrafts();
+  await publish();
+});
+
 test('a draft already in the draft box can be revised, and the next push replaces that draft', async t => {
   const published = [];
   let upload = { mediaId: 'box-1', images: 2 };
@@ -4920,53 +4969,4 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   assert.deepEqual(view.publication,originalWechat);
   await writeFile(final,article+'\n![escape](../../outside.png)\n');
   assert.equal((await call(route+'?platform=juejin')).status,409);
-});
-
-test('an invalid WeChat update is held across revisions without retrying the stale target', async t => {
-  const published = [];
-  let upload = { mediaId: 'box-1', images: 2 };
-  const writerPrompts = [];
-  let writeCalls = 0;
-  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
-    writerPrompts.push(prompt); writeCalls++;
-    await writeFile(join(directory, 'final.md'), '# 第 ' + writeCalls + ' 版正文');
-    await writeFile(join(directory, 'final.wx.html'), '<p>第 ' + writeCalls + ' 版正文</p>');
-    return '{"title":"第 ' + writeCalls + ' 版标题"}';
-  }, runPublish: async (host, directory, article) => { published.push({host,article});
-    if (article.updateMediaId) throw new Error('公众号接口 draft/update 返回 40007：invalid media_id');
-    return upload; } });
-  run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
-  assert.equal(run.operations.setPublishHost('wechat','aliyun',fixturePublishAccount), 'ok');
-  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
-  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
-  assert.equal(await run.operations.writeChosenDrafts(), true);
-  const draftId = run.operations.drafts()[0].directiveId;
-  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
-  assert.equal(await run.operations.publishApproved(), true);
-  const box = () => run.operations.overview().publications[0];
-  assert.deepEqual([box().state, box().mediaId, box().uploadedRevision, published[0].article.updateMediaId],
-    ['published', 'box-1', 0, undefined], 'the first push creates the draft');
-
-  // 草稿箱 != 发布：他看过之后还能改结构、换标题。
-  assert.equal(run.operations.reviseDraft({ draftId, note: '标题改成《一个 PR 一夜评审了五十多轮》，结构按他追问的顺序重排' }), true);
-  assert.deepEqual([run.operations.drafts()[0].status, run.operations.drafts()[0].statusNote], ['todo', '等改稿']);
-  assert.equal(await run.operations.writeChosenDrafts(), true);
-  assert.match(writerPrompts[1], /标题改成《一个 PR 一夜评审了五十多轮》/);
-  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
-    /《第 2 版标题》改好了.*确认推到草稿箱/);
-  assert.equal(box().state, 'waiting', 'the new version comes back as an upload decision, not a permanent block');
-
-
-  const publish=async()=>{
-    assert.equal(run.choose(run.kernel.departmentReports('owner',0).at(-1).reportId,'publish').verdict,'allow');
-    assert.equal(await run.operations.publishApproved(),true);
-    assert.equal(box().state,'held');
-    assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/40007/);
-    assert.equal(box().mediaId,'box-1');
-    assert.equal(published.length,2);
-  };
-  await publish();
-  assert.equal(run.operations.reviseDraft({draftId,note:'调整标题'}),true);
-  await run.operations.writeChosenDrafts();
-  await publish();
 });
