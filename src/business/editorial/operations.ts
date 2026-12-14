@@ -3053,7 +3053,22 @@ export class Operations {
       .some(row => this.overlappingEditorialScopes(scope,String(row.cwd)));
   }
 
-  private eligibleJob(): DraftJob | undefined {
+  private writerOperation(job:DraftJob) {
+    return 'operations-writer:' + job.draft_id + ':' + job.revision + ':' + contentDigest(job.originalDirectory ?? job.directory).slice(0,16);
+  }
+
+  private writerScope(job:DraftJob, separate:boolean) {
+    const root=this.editorialProjectScope(job.project_id) ?? dirname(dirname(job.directory));
+    // Inline reviews can use the project root. Preserve the original scope on replay.
+    if (job.stage==='write' && (separate || this.isSourceRewrite(job.draft_id,job.revision))
+      && dirname(job.directory)===join(root,'drafts')) {
+      const earlier = this.config.workspaces?.sessionForOperation(this.writerOperation(job));
+      if (!earlier || this.projectPath(job.project_id,earlier.cwd)===job.directory) return job.directory;
+    }
+    return root;
+  }
+
+  private eligibleJob(separate=false): DraftJob | undefined {
     const rows = this.db.prepare(`SELECT j.draft_id FROM operations_draft_jobs j JOIN operations_drafts d
       ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
       LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.id
@@ -3063,7 +3078,7 @@ export class Operations {
       ORDER BY j.updated_at,j.rowid`).all(this.ownerId, this.now());
     return rows.map(row=>this.job(String(row.draft_id))).find(job => {
       if (!job) return false;
-      const scope=this.editorialProjectScope(job.project_id) ?? dirname(dirname(job.directory));
+      const scope=this.writerScope(job,separate);
       return this.draftScopeAvailable(job.draft_id,scope) && !this.legacyScopeOccupied(scope) && !this.nativeMaterialConflict(scope);
     });
   }
@@ -3107,7 +3122,7 @@ export class Operations {
         deferEngineeringEditorialHandoff(this.db, this.ownerId, candidate, result, this.now() + engineeringHandoffRetryMs);
       }
       this.adoptLegacyDraft();
-      let job = this.eligibleJob();
+      let job = this.eligibleJob(Boolean(scheduler));
       if (!job) {
         const choice = this.nextChoice();
         if (!choice) return false;
@@ -3126,7 +3141,7 @@ export class Operations {
         });
         job = this.job(choice.directive_id)!;
       }
-      const legacyRoot=this.editorialProjectScope(job.project_id) ?? dirname(dirname(job.directory));
+      const legacyRoot=this.writerScope(job,Boolean(scheduler));
       if (!this.draftScopeAvailable(job.draft_id,legacyRoot) || this.legacyScopeOccupied(legacyRoot)
           || this.nativeMaterialConflict(legacyRoot)) return false;
       activeDraftId=job.draft_id;
@@ -3162,7 +3177,7 @@ export class Operations {
       if (!writer) return this.wait(job, '本机暂时找不到已选择的写稿 agent', this.now() + 5 * 60_000);
       let started = false;
       const directoryIdentity = job.originalDirectory ?? job.directory;
-      const operationId = 'operations-writer:' + job.draft_id + ':' + job.revision + ':' + contentDigest(directoryIdentity).slice(0, 16);
+      const operationId = this.writerOperation(job);
       const taskRef = 'draft:' + job.draft_id;
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/writer-' + job.revision + '-' + contentDigest(directoryIdentity).slice(0, 16);
       let releaseQuota: (() => void) | undefined;
@@ -3223,13 +3238,13 @@ export class Operations {
             note: job.owner_note, originalWords: !topic.urls.length && !brief?.research.length && !editorial ? brief?.note : undefined }
             : { topic, priorReview: previous?.result_json ?? null }),
           source: editorial ? JSON.parse(editorial.material) : null };
-        // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
+        // Use the same scope for admission and the native working directory.
         const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
         const recovery = this.recoveryIntent(job);
         const freshRecovery = recovery?.operation === operationId;
-        // These retries allocate a new article directory but keep the same ticket and project cwd.
+        // Retries allocate a new article directory but keep the same ticket.
         // A resumed DSH conversation still has the old article path in its history.
         // An already-recorded operation must replay with its original mode even after a status update.
         const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery' || job.reason === 'explicit_revision_retry' || job.reason === 'explicit_revision_handoff';
@@ -3237,7 +3252,7 @@ export class Operations {
           ?? (rewrite || freshRecovery || freshWriteRetry ? 'new' : 'auto');
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
-          : !rewrite && root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+          : legacyRoot !== job.directory && !rewrite && root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         // A retry still uses the project workspace. Give the writer one path relative to the
         // actual tool working directory instead of asking it to reconstruct a long absolute path.

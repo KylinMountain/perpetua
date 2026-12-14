@@ -5055,3 +5055,35 @@ test('source rewrite refuses an unknown upload and will not accept identical old
   assert.equal(await readFile(join(prior_directory,'final.md'),'utf8'),'# 同一篇\n\n旧正文');
   assert.notEqual(run.operations.overview().publications[0].state,'waiting');
 });
+
+for(const rewrite of [false,true]) test('independent scheduled writers overlap in one project, rewrite='+rewrite, async t=>{
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers();
+  const calls=[];
+  const {command,operations}=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+    runWriter:async(agent,dir,prompt,_signal,_record,turn)=>{
+      const n=calls.push({dir,cwd:turn.cwd});
+      nativeReceipt(agent,turn,'parallel-'+n);
+      if(n===(rewrite?3:1)){ entered.resolve(); await gate.promise; }
+      await writeFile(join(dir,'final.md'),'# Article '+n+'\n\nBody '+n);
+      return JSON.stringify({title:'Article '+n});
+    }});
+  command('ActivateCharter',{purpose:'Fixture',reportIntervalMs:60000});
+  command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}});
+  const ids=[];
+  for(const title of ['A','B']){
+    const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/'+title],title});
+    ids.push(draftId);
+    if(rewrite) await operations.writeChosenDrafts();
+  }
+  if(rewrite) for(const draftId of ids) assert.equal(operations.rewriteDraft({draftId}).ok,true);
+  const step=()=>operations.writeChosenDrafts(undefined,{separateRecoveryAndReview:true});
+  const first=step();
+  try {
+    await Promise.race([entered.promise,first.then(()=>assert.fail('first writer never started'))]);
+    assert.equal(await step(),true);
+    assert.equal(calls.length,rewrite?4:2);
+    assert.notEqual(calls.at(-2).dir,calls.at(-1).dir);
+    for(const call of calls.slice(-2)) assert.equal(call.cwd,call.dir);
+    assert.equal(operations.activeDrafts.size,1);
+  } finally { gate.resolve(); await first; }
+});
