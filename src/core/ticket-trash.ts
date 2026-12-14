@@ -148,6 +148,14 @@ export class TicketTrash {
         renameSync(row.source,row.destination);
       } else if (!matches(target)) return denied('archive_path_changed');
       this.governance.departmentTransaction(() => {
+        this.db.prepare("UPDATE operations_draft_jobs SET state='blocked',reason='ticket_archived',retry_at=NULL WHERE owner_id=? AND draft_id=?")
+          .run(this.owner,row.draft_id);
+        this.db.prepare("UPDATE operations_publications SET state='held',detail='ticket_archived' WHERE owner_id=? AND draft_id=?")
+          .run(this.owner,row.draft_id);
+        this.db.prepare(`DELETE FROM ticket_focus WHERE owner_id=? AND ticket_key=?`).run(this.owner,row.ticket_key);
+        this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND superseded_at IS NULL
+          AND (fact_key=? OR EXISTS (SELECT 1 FROM json_each(json_extract(body,'$.evidenceRefs')) WHERE value=?))`)
+          .run(Date.now(),this.owner,row.draft_id,row.draft_id);
         this.db.prepare("UPDATE ticket_trash SET state='archived' WHERE owner_id=? AND ticket_key=? AND state='moving'")
           .run(this.owner,row.ticket_key);
       });
@@ -164,17 +172,21 @@ export class TicketTrash {
       if (plan.confirmation!==confirmation) return denied('confirmation_changed');
       this.db.prepare(`INSERT INTO ticket_trash VALUES(?,?,?,?,?,?,?,?,?,'moving',?)`).run(this.owner,key,
         plan.draftId,plan.source,plan.destination,plan.confirmation,plan.device,plan.inode,plan.treeDigest,Date.now());
-      this.db.prepare("UPDATE operations_draft_jobs SET state='blocked',reason='ticket_archived',retry_at=NULL WHERE owner_id=? AND draft_id=?")
-        .run(this.owner,plan.draftId);
-      this.db.prepare("UPDATE operations_publications SET state='held',detail='ticket_archived' WHERE owner_id=? AND draft_id=?")
-        .run(this.owner,plan.draftId);
-      this.db.prepare(`DELETE FROM ticket_focus WHERE owner_id=? AND ticket_key=?`).run(this.owner,key);
-      this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND superseded_at IS NULL
-        AND (fact_key=? OR EXISTS (SELECT 1 FROM json_each(json_extract(body,'$.evidenceRefs')) WHERE value=?))`)
-        .run(Date.now(),this.owner,plan.draftId,plan.draftId);
       return this.journal(key)!;
     });
     if ('reason' in prepared) return prepared;
-    return prepared.state==='archived' ? {status:'archived' as const,key,recoverable:true} : this.finish(prepared);
+    if (prepared.state==='archived') return {status:'archived' as const,key,recoverable:true};
+    const result=this.finish(prepared);
+    if (result.status==='denied') {
+      // Release the reservation only while the original directory is still in place.
+      // After rename, retain the journal so the next call can settle the move.
+      try {
+        const source=stats(prepared.source);
+        if (source?.isDirectory() && String(source.dev)===prepared.device && String(source.ino)===prepared.inode)
+          this.db.prepare("DELETE FROM ticket_trash WHERE owner_id=? AND ticket_key=? AND confirmation=? AND state='moving'")
+            .run(this.owner,key,prepared.confirmation);
+      } catch { /* An unreadable source still needs reconciliation. */ }
+    }
+    return result;
   }
 }

@@ -1317,6 +1317,12 @@ export class SecretaryAgent {
     if (receipts.some(row=>row.state==='started')) return uncertain;
     if (receipts.some(row=>row.operation_id!==operationId))
       return '本轮已有其他办理回执，没有再开研发工单；请先核对原操作。';
+    // A model plan identifies the work. Only the current owner's request can authorize it.
+    const request=current.text.trim();
+    const delegate=/^(?:那就?|好[，, ]*|麻烦|请)?(?:让|叫|请|安排|交给|派给|通知|找)[\w .-]{0,24}研发(?:部|团队|同事)?(?:去|来|帮忙|帮我)?(?:调查|排查|查|核查|定位|修|解决|实现|处理|开发|做|看)/u;
+    const openTicket=/^(?:请|帮我|麻烦)?(?:开|派|建)(?:一|个|张|一个|一张)?(?:研发)?工?单/u;
+    if (!delegate.test(request) && !openTicket.test(request))
+      return '没有登记工单。请明确说明要让研发执行的任务。';
     const {projectId,goal}=parsed.data.engineeringDispatch;
     let result:ToolOutcome;
     try {
@@ -1336,6 +1342,9 @@ export class SecretaryAgent {
     if (source!==undefined && (typeof source!=='string'||!origin.messageIds.includes(source)))
       return {ok:false,output:'派单的来源必须是本轮收到的一条老板消息。没有登记工单。'};
     const messageId=typeof source==='string'?source:origin.id;
+    const instruction=origin.texts[origin.messageIds.indexOf(messageId)] ?? origin.text;
+    if (/(?:别|不要|不用|禁止|不许|暂不|无需|先不|不能|勿|不必|不准|不想).{0,16}(?:派单|开单|建单|工单|研发|执行|安排|动手|实施)|^(?:我)?只(?:需|想|要)?(?:问|解释|讨论|了解|咨询)/u.test(instruction))
+      return {ok:false,output:'本轮要求仅了解情况或明确限制了执行，未登记研发工单。'};
     const operationId=this.workSlot(messageId);
     let matched=this.db.prepare(`SELECT state,response,request_digest FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?`)
       .get(this.ownerId,operationId);

@@ -2196,3 +2196,14 @@ test('the secretary routes an explicit source rewrite to its own durable tool, n
   assert.match(results[0].out,/原稿单另排重写.*旧稿保留，未上传/);
   assert.equal(results[1].out,results[0].out);
 });
+
+test('a current model plan cannot override an owner refusal or a status question', async t=>{
+  const {secretary,replies,delivery}=await setup(t);
+  for (const words of ['只解释一下这个错误，别派单，也不要让研发执行。','让研发调查一下？先别派单','今天有什么进展？']) {
+    const id=secretary.say(words);
+    replies.push(JSON.stringify({engineeringDispatch:{sourceMessageId:id,projectId:'alpha',goal:'调查上传错误'}}));
+    await secretary.answerNext();
+    assert.match(secretary.messages(1,id)[0].reply,/没有登记|未登记/);
+    assert.equal(delivery.overview('alpha').length,0);
+  }
+});

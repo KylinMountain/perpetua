@@ -98,3 +98,19 @@ test('a registered unassigned session with a null task ref protects its nested w
   assert.equal(f.trash.preview(f.key).reason,'shared_draft_directory');
   assert.equal(await readFile(join(f.source,'final.md'),'utf8'),'# fixture article');
 });
+
+test('a failed move keeps the draft visible and requires a fresh preview after edits',async t=>{
+  const f=await fixture(t);
+  await f.ops.writeChosenDrafts();
+  const base=join(f.root,'drafts','.perpetua-ticket-trash');
+  await writeFile(base,'occupied');
+  const first=f.trash.preview(f.key);
+  assert.equal(f.trash.archive(f.key,first.confirmation).status,'denied');
+  assert.ok(f.ops.draftStatus(f.draftId));
+  assert.deepEqual(f.trash.pending(),[]);
+  await rm(base);
+  await writeFile(join(f.source,'new.md'),'added after failure');
+  assert.equal(f.trash.archive(f.key,first.confirmation).reason,'confirmation_changed');
+  const fresh=f.trash.preview(f.key);
+  assert.equal(f.trash.archive(f.key,fresh.confirmation).status,'archived');
+});
