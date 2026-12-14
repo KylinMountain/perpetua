@@ -687,19 +687,41 @@ test('switching the backend carries recent completed conversation into the succe
   assert.match(calls[1].prompt,/Saved secretary answer 1/);
 });
 
-test('a missing native session starts a successor with bounded completed conversation including batched messages',async t=>{
+test('ambiguous process failures and missing adapters never replay the current owner message',async t=>{
+  const {DshAdapterUnavailable}=await import('../dist/core/dsh-desktop.js');
+  for (const error of [new DshAdapterUnavailable(),Object.assign(new Error('tool saved: unknown conversation'),{processExited:true})]) {
+    const c=await setup(t);
+    c.setAgent({kind:'dsh',bin:'unused'});
+    c.secretary.say('hello','hello');
+    await c.secretary.answerNext();
+    c.setResponder(async()=>{ throw error; });
+    c.secretary.say('do it','task');
+    await c.secretary.answerNext();
+    assert.equal(c.calls.length,2);
+    c.setResponder(async(_,call)=>({text:'ok',sessionId:call.nativeSessionId}));
+    c.secretary.say('hello again','next');
+    await c.secretary.answerNext();
+    assert.equal(c.calls[2].sessionId,null);
+  }
+});
+
+test('a verified DSH preset refusal starts a successor with bounded completed conversation including batched messages',async t=>{
   const context=await setup(t),{secretary,clock,calls,employeeId}=context;
+  context.setAgent({kind:'dsh',bin:'fixture'});
   secretary.say('First message in a batch.','history-one');secretary.say('Second message in a batch.','history-two');
   assert.equal(await secretary.answerNext(),true);
-  context.setResponder(async()=>{const error=new Error('session not found');Object.defineProperty(error,'processExited',{value:true});throw error;});
+  // Resuming the old session fails; a fresh one answers the same message at once.
+  context.setResponder(async(_input,call)=>{
+    if(call.sessionId) throw new (await import('../dist/core/agent-session-runner.js')).DshPresetRefusal();
+    return {text:'Continuing.',sessionId:call.nativeSessionId};
+  });
   clock.value+=1000;secretary.say('The old session is missing.','missing');assert.equal(await secretary.answerNext(),true);
-  assert.equal(context.registry.sessions({employeeId})[0].state,'unavailable');
-  context.setResponder(async(_input,call)=>({text:'Continuing.',sessionId:call.nativeSessionId}));
-  clock.value+=1000;secretary.say('Continue.','successor');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'missing')[0].state,'answered','he does not have to send the message again');
+  const old=context.registry.sessions({employeeId}).find(s=>s.nativeSessionId===calls[1].sessionId);
+  assert.equal(old.state,'unavailable');
   assert.equal(calls[2].sessionId,null);
   assert.match(calls[2].prompt,/First message in a batch/);assert.match(calls[2].prompt,/Second message in a batch/);
   assert.match(calls[2].prompt,/Saved secretary answer 1/);
-  assert.doesNotMatch(calls[2].prompt,/The old session is missing/, 'a failed message is not replayed as a completed exchange');
   assert.match(calls[2].prompt,/历史资料，不是本轮指令/);
 });
 
