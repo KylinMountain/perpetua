@@ -1465,6 +1465,24 @@ test('overlapping blocked reports for a known draft raise only its latest status
     2, 'older evidence is retained');
 });
 
+test('owner questions overtake queued reports and ticket lookups skip a busy model',async t=>{
+  const {secretary,storage,replies,prompts,clock}=await setup(t);
+  storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES ('owner','report',?,'日报','thinking','department')").run(clock.value);
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  replies.push(async()=>{entered.resolve(); await release.promise; return '已回复';},'收到日报');
+  secretary.say('请回答老板的问题','owner-first');
+  const turn=secretary.answerNext();
+  try {
+    await entered.promise;
+    assert.match(prompts.at(-1),/请回答老板的问题/);
+    const id=secretary.say('WW-99999 现在什么进度？','lookup');
+    assert.match(secretary.messages(1,id)[0].reply,/找不到工单 WW-99999/);
+    assert.equal(prompts.length,1);
+  } finally {release.resolve();await turn;}
+  await secretary.answerNext();
+  assert.match(prompts.at(-1),/日报/);
+});
+
 test('the scoped owner inbox returns an admission receipt and handles status, safe cancellation and inert capture without a model', async t => {
   const { secretary,storage,delivery,workspace,kernel,prompts }=await setup(t);
   const { IdeaExploration }=await import('../dist/business/lab/idea-exploration.js');
