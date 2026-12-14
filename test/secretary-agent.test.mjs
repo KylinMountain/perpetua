@@ -2253,3 +2253,19 @@ test('a current model plan cannot override an owner refusal or a status question
     assert.equal(delivery.overview('alpha').length,0);
   }
 });
+
+test('local edits cannot escalate to source rewrite after a refusal', async t => {
+  const {secretary,replies}=await setup(t,{operations:{reviseDraft:()=>false,
+    rewriteDraft:()=>({ok:true,revision:1})}});
+  for (const words of ['关于稿件《从原材料重写》：标题加上末日榜单','不要从原材料重写，只改标题','为什么从原材料重写？','WW-00001 从原材料重写']) {
+    secretary.say(words);
+    const results=[];
+    replies.push(async tool=>{
+      results.push(await tool('revise-draft','WW-12345','--note',words));
+      results.push(await tool('rewrite-draft','WW-12345','--note','从原材料重写'));
+      return '未改动。';
+    });
+    await secretary.answerNext();
+    assert.deepEqual(results.map(r=>r.code),[1,1]);
+  }
+});

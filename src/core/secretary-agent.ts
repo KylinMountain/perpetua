@@ -329,7 +329,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - PR 合并自动收尾的消息：转告一句就行，不用问他。
 - 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 写稿完成先把稿子交给他看；不自动派审稿。只有他要独立审稿时，才用 review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就交给他看，不自动送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由内容创作部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id或WW单号 [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就交给他看，不自动送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由内容创作部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。旧的单条开单工具按原消息去重；同轮多个新任务用 delegate。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
@@ -337,7 +337,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
 - 实验室想法和内容创作部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
-- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」局部改用 revise-draft；从原材料另写用 rewrite-draft 稿件id或WW单号 [--note "这次要求"]；推和放着用 choose 回那条决定；如果稿单只有「准备公众号排版」而没有上传选项，先选择准备排版，告诉他生成后再确认上传，不要把准备排版说成已上传。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
+- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」局部改用 revise-draft，失败时报告原因，禁止改派重写；多篇重写时每张稿单的 --note 只写本篇要求，不转发其他选题。从原材料另写用 rewrite-draft 稿件id或WW单号 [--note "这次要求"]；推和放着用 choose 回那条决定；如果稿单只有「准备公众号排版」而没有上传选项，先选择准备排版，告诉他生成后再确认上传，不要把准备排版说成已上传。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
 - 他要把稿子同步到知乎、掘金或小红书长文：先按当前稿件对话、标题、工单号或「刚写好那篇」找到稿子，用 drafts 核对；只有多个候选都合理时才问他确认。不要求他先找工单号。告诉他已定位的标题和对应工单号（工作台会把工单号变成链接），请他在稿件页点指定渠道的「存到…草稿」并确认。这个入口只存草稿；不要把它当成公众号上传、新写稿或已发表，也别说已经同步。
 - 他说已发表、已发布或已群发：用 drafts 核对标题和工单号，对明确指到的每一篇运行 confirm-publication 单号，成功才告诉他工单已完成。老板的确认就能收尾，无需索要文章 ID 或发布时间。只说「发表吧」、只推到草稿箱或问发了没有，都不算已发表。多篇对不上时问他是哪几篇。
 - 实验室或内容创作部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
@@ -367,7 +367,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 - 他明确要把自己的口述、观点或实践写成稿，即使没给链接也直接用 collect --write --note "他的原话"，原样照抄，不概括成要点；他自己说了标题或角度才加 --title、--angle。不要索要链接，也不需要等选题。编辑按写作 skill 写，不做核实。
 - 每天自动出题沿用最近 24 小时未用收录的规则；只有他明确要补跑早报的自动选题时才用 topics 运营项目id。旧选题卡已过期就明确是历史，不要让他再选。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
-- 内容创作部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
+- 内容创作部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id或WW单号，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 内容创作部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
 - 内容创作部汇报写稿「执行结果无法确认」：用 retry-draft 稿件id，内容创作部自己核对上一轮停没停，停了就接着走。不要问他写稿停没停；没接着走就把它给的原因转告他。明确已结束但未交稿时，只汇报状态；等他要求重试，才用 retry-draft。
 - 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
@@ -1908,6 +1908,18 @@ export class SecretaryAgent {
       const draftId = positional[0], note = text('note')?.trim();
       if (!draftId) return fail('请指定要重写的 WW 工单号或稿件 ID。');
       if ((note?.length ?? 0) > ownerNoteLimit) return fail(`重写要求超过 ${ownerNoteLimit} 字，请先精简这次要点。`);
+      // Only current owner instructions can authorize a fresh manuscript.
+      const instructions = this.toolMessage?.texts.map(line => line.replace(/^关于稿件《.*?》[：:]/u,'').trim()) ?? [];
+      const explicit = /(?:从|使用|用|基于|按|拿)(?:原始|原来|原|源)的?(?:材料|素材|链接|资料|信源|来源)[^。！？?]{0,24}?(?:重写|重新写|写一篇|另写|再写)|推倒重写|整篇重写|全文重写|(?:不用|不沿用)(?:旧稿|原稿|现稿).{0,15}(?:重写|重新写)/u;
+      const target = new TicketIndex(this.db,this.ownerId).recordId('draft',draftId);
+      const allowed = instructions.some(line=>{
+        const keys = line.match(/WW-\d{5,}/gi) ?? [];
+        return explicit.test(line) && (!keys.length || keys.some(key=>
+          new TicketIndex(this.db,this.ownerId).recordId('draft',key.toUpperCase())===target));
+      });
+      if (!allowed || instructions.some(line=>
+        /[?？]|为什么|怎么就|是否|能否|可否|别再|不用从|不必|不要再|(?:不要|不想|禁止|别|无需|不需要|没有要求)[^，。；]{0,16}(?:重写|重新写)|只改|仅改/u.test(line)))
+        return fail('本轮没有明确授权从原材料重写。保留现稿，局部修改用 revise-draft，失败时请报告原因。');
       const result = this.config.operations.rewriteDraft({ draftId, ...(note ? {note} : {}) },this.operationId);
       return result.ok ? {ok:true,output:'已在原稿单另排重写（第 '+(result.revision+1)+' 版），只用原始材料。旧稿保留，未上传。'}
         : fail(result.why);
@@ -1917,9 +1929,10 @@ export class SecretaryAgent {
       const draftId = positional[0];
       if (!draftId) return fail('需要稿件 id，在内容创作部汇报的证据里。');
       if ((text('note')?.length ?? 0) > ownerNoteLimit) return fail(`他的改法超过 ${ownerNoteLimit} 字，挑最要紧的几条放进 --note，其余留给审稿报告。`);
-      return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) })
-        ? { ok: true, output: '已交给原写稿员工按审稿意见改一版，改完直接拿给他看，不再审稿。' }
-        : fail('这篇现在不能改：可能还在写或在审、正在传草稿箱、已经群发出去，或者还没有审稿报告（没有报告时要带上他说的改法 --note）。在草稿箱里的稿子可以改。');
+      let why = '请核对稿单和 --note 改法。';
+      return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) },reason=>{ why=reason; })
+        ? { ok: true, output: '已交给原写稿员工基于现稿改一版，改完直接拿给他看，不再审稿。' }
+        : fail('未安排改稿。'+why+' 保留现稿，不得改派重写。');
     }
     if (name === 'retry-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
