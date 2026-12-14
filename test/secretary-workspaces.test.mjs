@@ -687,13 +687,13 @@ test('switching the backend carries recent completed conversation into the succe
   assert.match(calls[1].prompt,/Saved secretary answer 1/);
 });
 
-test('a missing native session starts a successor with bounded completed conversation including batched messages',async t=>{
+test('a verified DSH preset refusal starts a successor with bounded completed conversation including batched messages',async t=>{
   const context=await setup(t),{secretary,clock,calls,employeeId}=context;
   secretary.say('First message in a batch.','history-one');secretary.say('Second message in a batch.','history-two');
   assert.equal(await secretary.answerNext(),true);
   // Resuming the old session fails; a fresh one answers the same message at once.
   context.setResponder(async(_input,call)=>{
-    if(call.sessionId){const error=new Error('session not found');Object.defineProperty(error,'processExited',{value:true});throw error;}
+    if(call.sessionId) throw new (await import('../dist/core/agent-session-runner.js')).DshPresetRefusal();
     return {text:'Continuing.',sessionId:call.nativeSessionId};
   });
   clock.value+=1000;secretary.say('The old session is missing.','missing');assert.equal(await secretary.answerNext(),true);
@@ -955,4 +955,22 @@ test('unbound legacy and rebound candidates are held visibly, never failed or re
   assert.equal(await secretary.answerNext(),true);
   assert.equal(secretary.messageReceipt(other).replyState,'answered');
   assert.equal(calls.length,2);
+});
+
+test('ambiguous process failures and missing adapters never replay the current owner message',async t=>{
+  const {DshAdapterUnavailable}=await import('../dist/core/dsh-desktop.js');
+  for (const error of [new DshAdapterUnavailable(),Object.assign(new Error('tool saved: unknown conversation'),{processExited:true})]) {
+    const c=await setup(t);
+    c.setAgent({kind:'dsh',bin:'unused'});
+    c.secretary.say('hello','hello');
+    await c.secretary.answerNext();
+    c.setResponder(async()=>{ throw error; });
+    c.secretary.say('do it','task');
+    await c.secretary.answerNext();
+    assert.equal(c.calls.length,2);
+    c.setResponder(async(_,call)=>({text:'ok',sessionId:call.nativeSessionId}));
+    c.secretary.say('hello again','next');
+    await c.secretary.answerNext();
+    assert.equal(c.calls[2].sessionId,null);
+  }
 });

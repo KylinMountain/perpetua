@@ -221,3 +221,9 @@ test('a report followed by a short note after a host job notice is returned whol
   assert.deepEqual(await f.read(), { state: 'completed', text: report + '\n\n后台任务不影响结论，报告以上一条为准。' },
     'narration that carried a tool call stays out; both answers stay in');
 });
+
+test('only the matching terminal NO_ADAPTER retires the old model context',async t=>{
+  const f=await fixture(t);
+  await f.write([start(),user(),end(12,3,{kind:'error',error:{code:'NO_ADAPTER'}})]);
+  assert.deepEqual(await f.read(),{state:'idle',adapterUnavailable:true});
+});

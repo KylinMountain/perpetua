@@ -15,9 +15,9 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, DshImageInputRejected, DshRateLimited } from './dsh-desktop.js';
+import { DshAdapterUnavailable, connectDshDesktop, DshImageInputRejected, DshRateLimited } from './dsh-desktop.js';
 import { readDshJournalTurn } from './dsh-journal-receipt.js';
-import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
+import { DshPresetRefusal, runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt, SessionRecord, SessionUse } from './workspace-registry.js';
 import type { Governance } from './governance.js';
 import type { TopicAgent } from '../business/editorial/index.js';
@@ -863,6 +863,7 @@ export class SecretaryAgent {
             ...(observed.state==='failed'?{failureCode:observed.reason}:{}),
             ...(outputRef?{outcome:'completed',outputRef}:{})});
           if (reconciled.status!=='recorded') { console.error('[secretary] could not settle '+use.operationId+': '+reconciled.reason); continue; }
+          if (observed.state==='idle' && observed.adapterUnavailable) registry.retireSession(session.sessionRef,'no_adapter');
           this.forgetTurnPid(use.operationId,session.cwd);
           settled=true;
           continue;
@@ -952,6 +953,8 @@ export class SecretaryAgent {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
       if (receipt.outcome!=='completed') {
+        if (receipt.reason==='dsh_preset_refused') throw new DshPresetRefusal();
+        if (receipt.reason==='no_adapter') throw new DshAdapterUnavailable();
         if (receipt.reason==='image_unscreenable') throw new DshImageInputRejected();
         if (receipt.reason==='rate_limited') throw new DshRateLimited();
         if (receipt.reason==='process_stop_reconciled') throw new SecretaryReplyLost();
@@ -1104,7 +1107,8 @@ export class SecretaryAgent {
         reason:'secretary_mailbox_never_armed',checkpoint:{inputRef}});
       else if (!locked && !launched && !signal?.aborted) abandon(error);
       else registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
-        reason:locked?'native_session_busy':(error instanceof DshImageInputRejected||error instanceof DshRateLimited)?error.code
+        reason:locked?'native_session_busy':error instanceof DshPresetRefusal?'dsh_preset_refused':
+          error instanceof DshAdapterUnavailable?'no_adapter':(error instanceof DshImageInputRejected||error instanceof DshRateLimited)?error.code
           :String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // The registry retires a known image-poisoned context atomically with its failure receipt.
       // An ordinary process failure leaves the conversation; missing native sessions are retired separately.
@@ -1128,8 +1132,8 @@ export class SecretaryAgent {
       catch (error) {
         // The failed turn has already retired a session that can no longer be resumed; answer him from a fresh one
         // now instead of making him send the message again.
-        if (signal?.aborted || !processExited(error) || !nativeSessionUnusable(String((error as Error)?.message))) throw error;
-        return this.trackedAgentTurn(agent,prompt,'secretary-turn:'+randomUUID(),armMailbox,signal);
+        if (signal?.aborted || !(error instanceof DshPresetRefusal)) throw error;
+        return this.trackedAgentTurn(agent,prompt,'secretary-preset:'+presentationDigest(operationId),armMailbox,signal);
       }
     }
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
@@ -1142,13 +1146,15 @@ export class SecretaryAgent {
         return (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.workspace(),
       prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory()}\n\n${prompt}`, images: this.turnImages, sessionId, signal })
       .catch(error => {
-        if (error instanceof DshImageInputRejected) {
+        if (error instanceof DshImageInputRejected || error instanceof DshAdapterUnavailable) {
           if (sessionId) this.db.prepare('DELETE FROM secretary_sessions WHERE owner_id=? AND agent=? AND session_id=?')
             .run(this.ownerId,agent.kind,sessionId);
           throw error;
         }
         if (sessionId && busyError.test(String((error as Error)?.message))) busy = true;
-        if (sessionId && processExited(error) && missingSession.test(String((error as Error)?.message))) missing = true;
+        if (sessionId && error instanceof DshPresetRefusal) missing=true;
+        else if (sessionId && processExited(error) && missingSession.test(String((error as Error)?.message)))
+          this.db.prepare('DELETE FROM secretary_sessions WHERE owner_id=? AND agent=? AND session_id=?').run(this.ownerId,agent.kind,sessionId);
         return undefined; }); }, () => this.now(), signal);
     let result = await run(current);
     // The Owner has this session open in the agent's own app, which holds its write lock. Starting another session would
@@ -3477,7 +3483,9 @@ export class SecretaryAgent {
         if (bundleReply) { finish('answered',bundleReply); return true; }
         const accepted=this.ordinaryAcceptedReply(operationId);
         if (accepted) { finish('answered',accepted,performed); return true; }
-        finish('failed', error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch,false)
+        finish('failed', error instanceof Error && processExited(error) && missingSession.test(error.message)
+          ? '原会话无法续接，已保留操作记录。请核对本轮结果，下一条消息将使用新会话。'
+          : error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch,false)
           : `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
         return true;
       }

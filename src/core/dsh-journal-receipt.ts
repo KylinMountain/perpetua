@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
-import { dshTerminalRateLimit, isDshHostContext, type DshTurnCheckpoint, type DshTurnObservation } from './dsh-desktop.js';
+import { dshAdapterUnavailable, dshTerminalRateLimit, isDshHostContext, type DshTurnCheckpoint, type DshTurnObservation } from './dsh-desktop.js';
 
 const maxJournalBytes = 16 * 1024 * 1024;
 const maxDecodedBytes = 64 * 1024 * 1024;
@@ -143,6 +143,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
           return text?.trim() && plain(text) !== plain(content(answer!, 'reasoning'))
             && answer!.content?.at(-1)?.type === 'text' ? { state: 'completed', text: withoutProviderStamp(text) } : { state: 'idle', completedWithoutDeliverable: true };
         }
+        if (dshAdapterUnavailable(data.reason)) return { state:'idle',adapterUnavailable:true };
         if (dshTerminalRateLimit(data.reason)) return { state:'failed',reason:'rate_limited' };
         if (typedImageFailure(data.reason) || (!reason.error && !reason.failure && lastAttemptImageRejected))
           return { state: 'failed', reason: 'image_unscreenable' };
