@@ -111,7 +111,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     for (const [route, title, empty] of [
       ['secretary', '秘书', '暂无简报或待决定事项。'], ['dev', '研发部', '暂无项目。'],
       ['ops', '内容创作部', '暂无已发布内容的数据。'], ['lab', '实验室', '暂无想法。'],
-      ['settings', '设置', hasDiscovery ? '尚未设置项目目录。' : '项目来源接口尚未接入。'],
+      ['settings', '设置', hasDiscovery ? '还没有添加文件夹。点「添加文件夹」选一个放代码的文件夹。' : '项目来源接口尚未接入。'],
     ]) {
       await page.locator('.sidebar a[href="#/' + route + '"]').click();
       await page.getByRole('heading', { name: title, exact: true }).waitFor();
@@ -189,7 +189,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await currentProjects;
   await page.locator('.sidebar a[href="#/dev"]').click();
-  await page.getByRole('button', { name: '打开' }).click();
+  await page.getByRole('button', { name: '续接会话' }).click();
   assert.equal(hits('/v1/project-discovery').length, 2);
   const expectedPath = hasDiscovery ? '/fixture' : "/fixture with '\\'' quote";
   assert.equal(await page.locator('#command').inputValue(), "cd -- '" + expectedPath + "' && claude --resume 'my'\\''id'");
@@ -309,10 +309,12 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'cancelled');
   const secretaryWorkspace = await mkdtemp(join(tmpdir(), 'perpetua-desktop-secretary-'));
   t.after(() => rm(secretaryWorkspace, { recursive: true, force: true }));
+  const reply = Promise.withResolvers();
   config.secretary = new SecretaryAgent(storage.db, kernel, config.ownerId, {
     workspace: secretaryWorkspace,
     agent: () => ({ kind: 'dsh', bin: '/fixture/dsh' }),
     turn: async () => {
+      await reply.promise;
       await writeFile(join(secretaryWorkspace, 'memory.md'), '# 记忆\n\n桌面秘书测试记忆');
       // The agent records the idea itself with its ./perpetua tool; nothing waits for a click.
       await new Promise((resolve, reject) => execFile(join(secretaryWorkspace, 'perpetua'), ['idea', '桌面秘书测试想法'],
@@ -323,13 +325,22 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.locator('.sidebar a[href="#/secretary"]').click();
   await page.locator('#secretary-text').fill('记一个桌面秘书测试想法');
   await page.locator('#secretary-form').getByRole('button', { name: '发送' }).click();
-  await page.getByText('秘书正在想…', { exact: true }).waitFor();
-  assert.equal(await config.secretary.answerNext(), true);
-  const action = page.locator('.secretary-action').filter({ hasText: '桌面秘书测试想法' });
-  await action.getByText('已执行', { exact: true }).waitFor();
-  assert.equal(await action.getByRole('button').count(), 0);
+  await page.getByText('已收到 · 暂在排队', { exact: true }).waitFor();
+  const answering = config.secretary.answerNext();
+  try {
+    await page.getByText('秘书正在想…', { exact: true }).waitFor();
+  } finally {
+    reply.resolve();
+    assert.equal(await answering, true);
+  }
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const action = page.locator('.relay').filter({ hasText: '记下想法' });
+  await action.getByText('✓ 已交出', { exact: true }).waitFor();
+  assert.equal(await action.locator('button:not(.relay-head)').count(), 0);
   assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), true);
-  await page.locator('#secretary-memory').getByText('桌面秘书测试记忆', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '展开今天、进行中和通知' }).click();
+  await page.locator('#secretary-memory').filter({ hasText: /^桌面秘书测试记忆$/ }).waitFor();
+  await page.getByRole('button', { name: '收起今天、进行中和通知' }).click();
   await page.locator('.sidebar a[href="#/settings"]').click();
   assert.equal(await page.locator('#disconnect').isVisible(), false, 'settings open on the first tab');
   await page.locator('.settings-tabs a[href="#/settings/connection"]').click();
@@ -391,32 +402,29 @@ test('Owner manages the default team in Settings, sees a named employee work and
   await page.locator('#employee-title').getByText('小林',{exact:true}).waitFor();
   // Work is given through the secretary; the employee page has no dispatch form.
   assert.equal(await page.getByRole('button',{name:'授权并派单'}).count(),0);
-  const dispatched = await delivery.dispatch({ projectId:'demo', employeeId:engineer, goal:'修复导出', session:{mode:'new'}, workspace:'auto',
+  const dispatched = await delivery.dispatch({ projectId:'demo', employeeId:engineer, goal:'修复导出', session:{mode:'new',tool:'codex'}, workspace:'auto',
     operationId:'dispatch-export', editorial:{ employeeId:editor, projectId:'content' } });
   assert.equal(dispatched.status,'queued');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await page.locator('#employee-jobs').getByText(/待接单/).waitFor();
-    const job = delivery.team.overview().jobs[0];
+  await page.locator('#employee-jobs').getByText(/Todo/).waitFor();
+  const job = delivery.team.overview().jobs[0];
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const card = page.locator('#employee-jobs');
   // The review is the Owner's words to the secretary; the job card only says it is waiting for them.
-  await card.getByText(/等你评审。跟秘书说/).waitFor();
+  await card.getByText(/In Review/).waitFor();
   assert.equal(await card.getByRole('button',{name:/验收通过|退回修改/}).count(),0);
-  assert.equal(delivery.review({ reportId:job.id, attempt:1, accepted:false, note:'请补充示例' }),true);
+  assert.deepEqual(delivery.revise({ reportId:job.id, note:'请补充示例' }), { status:'queued', reportId:job.id, attempt:2 });
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await card.getByLabel('续办工具').selectOption('claude');
-  await card.getByRole('button',{name:'继续此工单'}).click();
-  await page.locator('#approval button[value="apply"]').click();
-  await card.getByText(/等待续办 · Claude Code/).waitFor();
+  await card.getByText(/等待续办 · Codex/).waitFor();
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await card.getByText('历次交付（1）').click();
   await card.getByText('第 1 次 · Codex').waitFor();
-  await card.getByText(/等你评审。跟秘书说/).waitFor();
-  assert.equal(delivery.review({ reportId:job.id, attempt:2, accepted:true, note:'' }),true);
+  await card.getByText(/In Review/).waitFor();
+  assert.equal(delivery.close({ reportId:job.id }),true);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Claude Code/).waitFor();
+  await page.locator('#employee-jobs').getByText(/Done · 执行工具 Codex/).waitFor();
   await operations.writeChosenDrafts();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await card.getByRole('link',{name:'阿禾'}).click();
