@@ -1339,10 +1339,11 @@ export class SecretaryAgent {
   private async invokeEngineeringWork(args:string[], performed:SecretaryAction[]) {
     const origin=this.toolMessage!;
     const source=parseToolArgs(args).flags.get('source-message');
-    if (source!==undefined && (typeof source!=='string'||!origin.messageIds.includes(source)))
+    if (source!==undefined && (typeof source!=='string'||!(origin.messageIds ?? [origin.id]).includes(source)))
       return {ok:false,output:'派单的来源必须是本轮收到的一条老板消息。没有登记工单。'};
     const messageId=typeof source==='string'?source:origin.id;
-    const instruction=origin.texts[origin.messageIds.indexOf(messageId)] ?? origin.text;
+    const instruction=String(this.db.prepare("SELECT text FROM secretary_messages WHERE owner_id=? AND id=? AND origin='owner'")
+      .get(this.ownerId,messageId)?.text ?? origin.text);
     if (/(?:别|不要|不用|禁止|不许|暂不|无需|先不|不能|勿|不必|不准|不想).{0,16}(?:派单|开单|建单|工单|研发|执行|安排|动手|实施)|^(?:我)?只(?:需|想|要)?(?:问|解释|讨论|了解|咨询)/u.test(instruction))
       return {ok:false,output:'本轮要求仅了解情况或明确限制了执行，未登记研发工单。'};
     const operationId=this.workSlot(messageId);
