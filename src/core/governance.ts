@@ -6,7 +6,8 @@ import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
-import { productOperationsFact, productOperationsSnapshot, summarizeProductOperations } from './product-operations-snapshot.js';
+import { currentOperationsSummary, isEmptySnapshot, productOperationsFact, productOperationsMaxAge, productOperationsSnapshot,
+  sameOperationsSignal, summarizeProductOperations } from './product-operations-snapshot.js';
 import type { DepartmentReport } from './domain.js';
 import type { Storage } from './storage.js';
 import { departmentReports, produceSecretaryBriefs, projectDepartment, projectDirectives, recordDepartmentReport,
@@ -232,15 +233,37 @@ export class Governance {
       if (snapshot.capturedAt > now) return deny('invalid_report_time');
       const digest = createHash('sha256').update(JSON.stringify([projectId, snapshot])).digest('hex');
       const reportId = 'product-ops-' + digest;
-      const latest = this.storage.db.prepare(`SELECT report_id,body FROM department_reports
+      // Compare original observations, not a summary derived from a moving baseline or an older build.
+      const lookup = this.storage.db.prepare(`SELECT body FROM department_reports
+        WHERE owner_id=? AND report_id=? AND project_id=? AND department='business' AND fact_key=?`);
+      const observation = (id: string) => {
+        const row = lookup.get(ownerId, id, projectId, productOperationsFact);
+        return row ? (JSON.parse(String(row.body)) as DepartmentReport).productOperations : undefined;
+      };
+      const original = observation(reportId);
+      if (original) return JSON.stringify(original) === JSON.stringify(snapshot)
+        ? { status: 'duplicate' as const, reportId } : deny('report_identity_conflict');
+      if (now - snapshot.capturedAt > productOperationsMaxAge) return deny('snapshot_expired');
+      if (isEmptySnapshot(snapshot)) return deny('snapshot_empty');
+      const latest = this.storage.db.prepare(`SELECT delivered_at,body FROM department_reports
         WHERE owner_id=? AND project_id=? AND department='business' AND fact_key=? AND superseded_at IS NULL`)
         .get(ownerId, projectId, productOperationsFact);
-      if (latest && Number((JSON.parse(String(latest.body)) as DepartmentReport).createdAt) === snapshot.capturedAt &&
-        latest.report_id !== reportId) return deny('snapshot_time_conflict');
+      const prior = latest ? JSON.parse(String(latest.body)) as DepartmentReport : undefined;
+      if (prior?.createdAt === snapshot.capturedAt) return deny('snapshot_time_conflict');
+      const previous = prior?.productOperations && now - prior.createdAt <= productOperationsMaxAge ? prior : undefined;
+      // Only an actual digest covers a refresh. Multiple imports before the first digest must still report once.
+      const refresh = previous?.productOperations && sameOperationsSignal(previous.productOperations, snapshot);
+      const coveredBy = refresh ? (latest?.delivered_at != null ? previous.reportId : previous.productOperationsCoveredBy) : undefined;
+      // Carry one reference, not a chain: repeated 0/6 readings must not hide the preceding 2/8.
+      const baselineId = refresh ? previous.evidenceRefs[0] : previous?.reportId;
+      const baseline = baselineId && refresh ? observation(baselineId) : previous?.productOperations;
+      const compare = baselineId && baseline && now - baseline.capturedAt <= productOperationsMaxAge ? baseline : undefined;
       return this.reportFromDepartment(ownerId, {
         reportId, projectId, department: 'business', factKey: productOperationsFact,
         causationId: reportId, createdAt: snapshot.capturedAt, kind: 'result', urgency: 'digest',
-        summary: summarizeProductOperations(snapshot), evidenceRefs: [], productOperations: snapshot,
+        summary: summarizeProductOperations(snapshot, compare), evidenceRefs: compare && baselineId ? [baselineId] : [],
+        productOperations: snapshot,
+        ...(coveredBy ? { productOperationsCoveredBy: coveredBy } : {}),
       });
     });
   }
@@ -252,7 +275,9 @@ export class Governance {
       AND d.department='business' AND d.stopped_at IS NULL`).all(ownerId, productOperationsFact);
     return rows.map(row => {
       const report = JSON.parse(String(row.body)) as DepartmentReport;
-      return { projectId: report.projectId, reportId: report.reportId, summary: report.summary, snapshot: report.productOperations };
+      const snapshot = report.productOperations;
+      const summary = snapshot ? currentOperationsSummary(snapshot, report.summary, this.clock.now()) : report.summary;
+      return { projectId: report.projectId, reportId: report.reportId, summary, snapshot };
     });
   }
 

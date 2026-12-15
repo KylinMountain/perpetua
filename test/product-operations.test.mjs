@@ -85,7 +85,7 @@ test('Owner control imports an aggregate through department reports and secretar
   assert.deepEqual(g.latestProductOperations('owner'), []);
 });
 
-test('TradingAgents collector returns only permitted totals and leaves missing sources unknown', async t => {
+test('TradingAgents collector supplies only totals through the secretary digest and distinguishes missing sources', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'trading-ops-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'test #1.sqlite');
@@ -105,27 +105,56 @@ test('TradingAgents collector returns only permitted totals and leaves missing s
   assert.equal(output.newAccounts, 1);
   assert.equal(output.olderReauthenticated, 1);
   assert.equal(output.unansweredFeedback, null);
-  db.exec('CREATE TABLE feedbacks (replied_at TEXT, admin_reply TEXT)');
-  assert.equal(JSON.parse(run()).unansweredFeedback, 0);
+  const control = await Storage.open(':memory:');
+  t.after(() => control.close());
+  let now = Date.now();
+  const g = new Governance(control, { now: () => now });
+  project(g, 'trading', true);
+  const url = await serve(g, t);
+  assert.equal((await post(url, output)).status, 200);
+
+  // A failed rule was disabled, not repaired. The synthetic source is the only writer here.
+  db.exec(`CREATE TABLE feedbacks (replied_at TEXT, admin_reply TEXT);
+    UPDATE scheduled_analyses SET is_active=0 WHERE last_run_status='failed'`);
+  const next = JSON.parse(run());
+  assert.equal(next.unansweredFeedback, 0);
   db.close();
+  now = Date.now();
+  assert.equal((await post(url, next)).status, 200);
+  now = new Date(now + day).setHours(9, 0, 0, 0);
+  assert.equal(g.produceDueSecretary(), true);
+  const feed = await (await fetch(url + '/v1/secretary/feed', { headers })).json();
+  assert.doesNotMatch(JSON.stringify(feed), /@example|email/);
+  const reports = feed.entries.flatMap(entry => entry.reports ?? []);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0].summary, /1\/2.*0\/1.*停用.*不能确认恢复/);
 });
 
 test('运营部 workbench renders an actual snapshot from control API', { skip: !process.env.PERPETUA_PLAYWRIGHT_MODULE }, async t => {
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
-  const g = new Governance(storage);
+  let now = Date.now();
+  const g = new Governance(storage, { now: () => now });
   project(g, 'trading', true);
   const url = await serve(g, t);
-  const r = await post(url, snap(Date.now() - 1));
+  const r = await post(url, snap(now - 1));
   assert.equal(r.status, 200);
   const { chromium } = await import(process.env.PERPETUA_PLAYWRIGHT_MODULE);
   const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
   t.after(() => browser.close());
   const page = await browser.newPage();
-  await page.goto(url + '/#/business');
-  await page.locator('#token').fill(token);
-  await page.getByRole('button', { name: '连接', exact: true }).click();
-  await page.locator('#business-products').getByText(/最近一次失败的定时规则 1\/3/).waitFor({ timeout: 10000 });
+  const verify = async pattern => {
+    await page.goto(url + '/#/business');
+    await page.locator('#token').fill(token);
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+    await page.locator('#business-products').getByText(pattern).waitFor({ timeout: 10000 });
+    await page.goto('about:blank');
+  };
+  await verify(/最近一次失败的定时规则 1\/3/);
+  assert.equal((await post(url, snap(now, { scheduledRules: { active: 2, failed: 0 } }))).status, 200);
+  await verify(/1\/3.*0\/2.*不能确认恢复/);
+  now += 2 * day + 1;
+  await verify(/已过期.*重新采集/);
 });
 
 test('optional live aggregate replay uses only isolated storage', { skip: !process.env.PERPETUA_PRODUCT_REPLAY }, async t => {
@@ -133,7 +162,7 @@ test('optional live aggregate replay uses only isolated storage', { skip: !proce
   const value = JSON.parse(await readFile(process.env.PERPETUA_PRODUCT_REPLAY, 'utf8'));
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
-  const g = new Governance(storage, { now: () => Math.max(value.capturedAt + 1, Date.now()) });
+  const g = new Governance(storage, { now: () => value.capturedAt + 1 });
   project(g, 'trading-replay', true);
   const url = await serve(g, t);
   const first = await (await post(url, value, 'trading-replay')).json();
@@ -142,4 +171,126 @@ test('optional live aggregate replay uses only isolated storage', { skip: !proce
   assert.deepEqual(replay, { ...first, status: 'duplicate' });
   const inbox = await (await fetch(url + '/v1/inbox', { headers })).json();
   assert.deepEqual(inbox.productOperations[0].snapshot, value);
+});
+
+test('Expired or empty samples cannot replace a usable reading or prompt stale advice', async t => {
+  const db = await Storage.open(':memory:');
+  t.after(() => db.close());
+  let now = new Date(2026, 11, 10, 8).getTime();
+  const g = new Governance(db, { now: () => now });
+  project(g, 'trading', true);
+  const url = await serve(g, t);
+  const inbox = async () => (await (await fetch(url + '/v1/inbox', { headers })).json()).productOperations[0];
+  const oldest = snap(now - 2 * day);
+  const rejected = await post(url, snap(oldest.capturedAt - 1));
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json()).reason, 'snapshot_expired');
+  const receipt = await (await post(url, oldest)).json();
+  assert.equal(receipt.status, 'recorded');
+  const empty = await post(url, snap(now, {
+    newAccounts: null, olderReauthenticated: null, scheduledRules: null, unansweredFeedback: null,
+  }));
+  assert.equal(empty.status, 409);
+  assert.equal((await empty.json()).reason, 'snapshot_empty');
+  assert.deepEqual((await inbox()).snapshot, oldest);
+  now += 3_600_000;
+  assert.equal(g.produceDueSecretary(), false);
+  assert.deepEqual(await (await post(url, oldest)).json(), { ...receipt, status: 'duplicate' });
+  const stale = await inbox();
+  assert.match(stale.summary, /过期.*重新采集/);
+  assert.doesNotMatch(stale.summary, /先核对失败原因/);
+  const reports = (await (await fetch(url + '/v1/department-reports', { headers })).json()).reports;
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].summary, stale.summary);
+  assert.equal((await (await post(url, snap(now))).json()).status, 'recorded');
+  assert.doesNotMatch((await inbox()).summary, /过期/);
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+});
+
+test('A refreshed observation is not a new incident; a smaller rule pool does not prove recovery', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'product-digest-'));
+  const path = join(dir, 'control.sqlite');
+  let db = await Storage.open(path);
+  t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
+  let now = new Date(2026, 11, 10, 8).getTime();
+  const clock = { now: () => now };
+  let g = new Governance(db, clock);
+  project(g, 'trading', true);
+  let url = await serve(g, t);
+  const feed = async () => (await (await fetch(url + '/v1/secretary/feed', { headers })).json()).entries
+    .flatMap(entry => entry.reports ?? []).filter(r => r.productOperations);
+  const sample = (extra = {}) => snap(now, { scheduledRules: { active: 8, failed: 2 }, ...extra });
+  const first = sample();
+  const receipt = await (await post(url, first)).json();
+  now += 60_000;
+  const next = sample({ newAccounts: 1 });
+  await post(url, next);
+  now += 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+  assert.deepEqual((await feed()).map(r => r.productOperations), [next]);
+  db.close();
+  db = await Storage.open(path);
+  g = new Governance(db, clock);
+  url = await serve(g, t);
+  const refresh = sample({ newAccounts: 2 });
+  const refreshed = await (await post(url, refresh)).json();
+  assert.equal(refreshed.status, 'recorded');
+  assert.deepEqual(g.latestProductOperations('owner')[0].snapshot, refresh);
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), false);
+  assert.deepEqual((await feed()).map(r => r.productOperations), [next]);
+  assert.deepEqual(await (await post(url, first)).json(), { ...receipt, status: 'duplicate' });
+  const fewer = sample({ scheduledRules: { active: 6, failed: 0 } });
+  const observed = await (await post(url, fewer)).json();
+  assert.deepEqual(await (await post(url, fewer)).json(), { ...observed, status: 'duplicate' });
+  // Another refresh before the digest must not obscure why failure counts fell.
+  now += 60_000;
+  const latest = await (await post(url, sample({ scheduledRules: fewer.scheduledRules, newAccounts: 5 }))).json();
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+  const report = (await feed()).at(-1);
+  assert.equal(report.reportId, latest.reportId);
+  assert.equal(report.productOperations.newAccounts, 5);
+  assert.deepEqual(report.evidenceRefs, [refreshed.reportId]);
+  assert.match(report.summary, /2\/8.*0\/6/);
+  assert.match(report.summary, /停用.*不能确认恢复/);
+  assert.match(report.summary, /同一规则.*自然调度.*送达/);
+  assert.doesNotMatch(report.summary, /已恢复|已修复/);
+  await post(url, sample({ scheduledRules: null }));
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+  assert.match((await feed()).at(-1).summary, /定时规则 未知/);
+});
+
+test('Missing counts, feedback changes and pause boundaries remain visible without claiming a fix', async t => {
+  const db = await Storage.open(':memory:');
+  t.after(() => db.close());
+  let now = new Date(2026, 11, 10, 8).getTime();
+  const g = new Governance(db, { now: () => now });
+  project(g, 'trading', true);
+  const url = await serve(g, t);
+  const command = (kind, expectedVersion) => g.command('owner', { type: 'RecordProjectDirective',
+    version: 1, projectId: 'trading', commandId: kind, expectedVersion, payload: { kind, payload: {} } });
+  const send = async extra => assert.equal((await post(url, snap(now, extra))).status, 200);
+  const latestBrief = () => g.secretaryFeed('owner', 0).entries.flatMap(entry => entry.reports ?? []).at(-1)?.summary;
+  await send({});
+  assert.equal(command('pause', 3).verdict, 'allow');
+  now += 3_600_000;
+  assert.equal(g.produceDueSecretary(), false);
+  assert.equal(command('continue', 4).verdict, 'allow');
+  assert.equal(g.produceDueSecretary(), true);
+  const clear = { scheduledRules: { active: 3, failed: 0 } };
+  await send(clear);
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+  assert.match(latestBrief(), /1\/3.*0\/3.*不能确认恢复/);
+  await send({ ...clear, unansweredFeedback: 4 });
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+  assert.match(latestBrief(), /待回复反馈 2 → 4/);
+  await send({ ...clear, unansweredFeedback: 4, newAccounts: null });
+  now += 12 * 3_600_000;
+  assert.equal(g.produceDueSecretary(), true);
+  assert.match(latestBrief(), /注册 未知/);
 });
