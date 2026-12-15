@@ -69,7 +69,7 @@ export const departmentReportSchema = z.strictObject({
   kind: z.enum(['result', 'decision', 'blocked', 'stalled', 'risk', 'accepted', 'review']),
   urgency: z.enum(['now', 'digest']), summary: reportSummary,
   evidenceRefs: z.array(id).max(128).transform(refs => refs.slice(0, 16)), decision: reportDecision.optional(),
-  productOperations: productOperationsSnapshot.optional(),
+  productOperations: productOperationsSnapshot.optional(), productOperationsCoveredBy: id.optional(),
 }).refine(report => report.kind === 'decision' ? !!report.decision : !report.decision || report.kind === 'stalled', 'invalid_report_decision');
 export type DepartmentReport = z.infer<typeof departmentReportSchema>;
 

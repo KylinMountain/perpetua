@@ -5,6 +5,7 @@ import type { DepartmentReport, ProjectDirective, ProjectScope } from './domain.
 import { attentionCount, formatter, isQuiet, localTime } from './owner-attention.js';
 import type { AttentionPolicy } from './owner-attention.js';
 import { issueView } from './issue-status.js';
+import { currentOperationsSummary, productOperationsFact, productOperationsMaxAge } from './product-operations-snapshot.js';
 
 const defaultMorning = 8 * 60 + 30;
 const defaultEvening = 21 * 60;
@@ -124,6 +125,8 @@ export function recordDepartmentReport(db: DatabaseSync, scope: ProjectScope, re
 
 function reportView(row: ReportRow, now: number) {
   const report = reportBody(row);
+  if (report.productOperations)
+    report.summary = currentOperationsSummary(report.productOperations, report.summary, now);
   const state: ReportState = row.superseded_at !== null ? 'superseded' : !report.decision ? 'informational'
     : row.replied ? 'answered' : report.decision.expiresAt <= now ? 'expired' : 'open';
   return { ...report, sequence: row.sequence, state, projectVersion: row.version };
@@ -187,10 +190,17 @@ export function projectDirectives(db: DatabaseSync, { ownerId, projectId }: Proj
     ORDER BY decided_at,rowid`).all(ownerId, projectId).map(row => ({ ...row, payload: JSON.parse(String(row.payload)) }));
 }
 
+// A fresh observation remains on the product page, but should not consume the owner's attention twice.
+const operationsReport = `r.department='business' AND r.fact_key='${productOperationsFact}'`;
+const eligibleForBrief = `${isVisible} AND (NOT (${operationsReport}) OR
+  (json_extract(r.body,'$.productOperationsCoveredBy') IS NULL AND json_extract(r.body,'$.productOperations.capturedAt')>=?
+  AND EXISTS(SELECT 1 FROM projects p WHERE p.owner_id=r.owner_id AND p.id=r.project_id AND p.state='active')))`;
+
 export function produceSecretaryBriefs(db: DatabaseSync, now: number): boolean {
-  const owners = db.prepare(`SELECT DISTINCT r.owner_id FROM department_reports r WHERE ${isVisible}
+  const oldest = now - productOperationsMaxAge;
+  const owners = db.prepare(`SELECT DISTINCT r.owner_id FROM department_reports r WHERE ${eligibleForBrief}
     AND (r.delivered_at IS NULL OR (r.reminded_at IS NULL AND json_extract(r.body,'$.decision.expiresAt')<=?
-      AND NOT EXISTS (SELECT 1 FROM project_directives d WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id)))`).all(now);
+      AND NOT EXISTS (SELECT 1 FROM project_directives d WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id)))`).all(oldest, now);
   let produced = false;
   for (const row of owners) {
     const ownerId = String(row.owner_id);
@@ -201,13 +211,13 @@ export function produceSecretaryBriefs(db: DatabaseSync, now: number): boolean {
     const slots = [['morning', schedule.morningMinute], ['evening', schedule.eveningMinute]] as const;
     for (const [kind, minute] of slots) {
       if (local.minute < minute || db.prepare('SELECT 1 FROM secretary_feed WHERE owner_id=? AND kind=? AND local_day=?').get(ownerId, kind, local.day)) continue;
-      const rows = db.prepare(`${withContext} WHERE r.owner_id=? AND ${isVisible} AND
+      const rows = db.prepare(`${withContext} WHERE r.owner_id=? AND ${eligibleForBrief} AND
         (r.delivered_at IS NULL OR (?='morning' AND r.reminded_at IS NULL AND json_extract(r.body,'$.decision.expiresAt')<=?
           AND NOT EXISTS (SELECT 1 FROM project_directives d WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id)))
         ORDER BY CASE WHEN json_type(r.body,'$.decision')='object' THEN 0
           WHEN json_extract(r.body,'$.kind')='risk' THEN 1 WHEN json_extract(r.body,'$.kind')='blocked' THEN 2
           WHEN json_extract(r.body,'$.kind')='stalled' THEN 3 ELSE 4 END,r.sequence`)
-        .all(ownerId, kind, now) as unknown as ReportRow[];
+        .all(ownerId, oldest, kind, now) as unknown as ReportRow[];
       let decisions = 0, regularReports = 0;
       const settledAt = labBriefSettlementLookup(db, ownerId);
       const selected: ReportRow[] = [];
@@ -240,8 +250,13 @@ export function secretaryFeed(db: DatabaseSync, ownerId: string, after: number, 
     FROM secretary_feed WHERE owner_id=? AND sequence>? ORDER BY sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`)
     .all(ownerId, after, limit) as unknown as FeedRow[];
   if (recent) rows.reverse();
-  const liveRows = db.prepare(`${withContext} WHERE r.owner_id=? AND ${isVisible}
-    AND r.sequence IN (SELECT value FROM json_each(?))`);
+  // Keep an already issued digest readable while a refresh covers the same signal. Never rewrite the
+  // numbers in that digest, or revive it after an actual change, handover or stop.
+  const liveRows = db.prepare(`${withContext} WHERE r.owner_id=? AND r.sequence IN (SELECT value FROM json_each(?))
+    AND ((${isVisible}) OR (${operationsReport} AND EXISTS (SELECT 1 FROM department_reports latest
+      WHERE latest.owner_id=r.owner_id AND latest.project_id=r.project_id AND latest.department=r.department
+        AND latest.fact_key=r.fact_key AND latest.superseded_at IS NULL
+        AND json_extract(latest.body,'$.productOperationsCoveredBy')=r.report_id)))`);
   // A proactive notification is constrained by the attention policy. Opening the workbench is an Owner read:
   // its actionable inbox must include decisions that have not been announced yet, without marking them delivered.
   // Keep the incremental feed contract restricted to already-announced decisions for non-workbench consumers.
