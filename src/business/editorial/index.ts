@@ -32,3 +32,4 @@ export { scheduleWechatBackfill } from './wechat-backfill.js';
 export { wechatBackfillHistory } from './wechat-backfill.js';
 export { diagnoseWechatReach } from './wechat-reach.js';
 export { wechatReachReports } from './wechat-reach.js';
+export { draftUploadStatus } from './draft-upload-status.js';

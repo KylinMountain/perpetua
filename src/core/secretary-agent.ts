@@ -28,6 +28,7 @@ import { pendingOwnerDecisions } from './owner-reports.js';
 import { ownerTitle, secretarySchedule } from './secretary.js';
 import { engineeringIssueStatus, type IssueStatusView } from './issue-status.js';
 import { TicketIndex, ticketKeyPattern } from './tickets.js';
+import { claimsDraftPresence, draftReceiptQuery, draftReceiptLines } from './secretary-draft-receipts.js';
 import { ticketStatus } from './ticket-board.js';
 import { delegationDigest, delegationOperationId, delegationSpec, PikaDelegationStore, type DelegationCommand, type DelegationCommandRow } from './pika-delegation.js';
 import { messageFingerprint, PikaMessageStore, scopedMessageId, webMessageSource, type MessageSource } from './pika-message-store.js';
@@ -213,7 +214,7 @@ const ticketStatusRequest = /^\/(?:状态|status)\s+([a-z]{2,5}-\d{5,})$/i;
 const ticketCancelRequest = /^\/(?:取消|cancel)\s+([a-z]{2,5}-\d{5,})\s+(\d{1,12})$/i;
 const localIdeaRequest = /^\/(?:idea|记(?:个)?想法)(?:[：:]\s*|\s+)([\s\S]+)$/i;
 const localExplicitRequest = /^\/(research|研究|draft|写稿|work|派单)(?:\s+([\s\S]+))?$/i;
-const localSlash = /^\/(?:status|状态|cancel|取消|idea|记(?:个)?想法|research|研究|draft|写稿|work|派单|work-status|派单状态)(?:\s|$)/i;
+const localSlash = /^\/(?:草稿回执|status|状态|cancel|取消|idea|记(?:个)?想法|research|研究|draft|写稿|work|派单|work-status|派单状态)(?:\s|$)/i;
 const busyError = /already owned by an active write handle|session.*(is )?(locked|in use)/i;
 // A native session that can no longer be resumed: gone, or (DSH 0.3) recorded under an agent preset the one-shot
 // runner refuses, e.g. after it was opened in the DSH app. Either way the secretary retires it and starts fresh.
@@ -2528,8 +2529,7 @@ export class SecretaryAgent {
         .run(this.ownerId, id, this.now(), words);
       const insert = this.db.prepare('INSERT INTO secretary_message_images(owner_id,message_id,position,mime,data) VALUES (?,?,?,?,?)');
       images.forEach((image, index) => insert.run(this.ownerId, id, index + 1, image.mime, image.data));
-      // Only deliberately invoked slash commands take the deterministic shortcut.
-      // Ordinary language belongs to the contextual secretary, even when it looks like an instruction.
+      // Only explicit commands and standalone read-only ticket questions take the shortcut.
       if (images.length === 0) this.handleLocalMessage(id,words);
       else if (localSlash.test(words) || localIdeaRequest.test(words)) this.answerLocalMessage(id,'快捷指令只收明确的文本参数，未登记工单。请不带附件重发。');
       return id;
@@ -2679,31 +2679,17 @@ export class SecretaryAgent {
     const aboutDraft=/公众号|草稿箱|稿件|篇|[A-Z]{2,5}-\d{5,}/i.test(words+reply);
     const claimsSuccess=reply.split(/[，,。！？!?；;\n]/u).some(part=>{
       const positive=part.replace(/(?:没有|没|未|不|无法)(?:能|成功|曾)?(?:在|上传|推送|推到|推入|进入|存入)|(?:上传|推送)(?:失败|未成功)/gu,'\n');
-      return draftClaim.test(positive) || (aboutDraft && uploadClaim.test(positive));
+      return claimsDraftPresence(part) || draftClaim.test(positive) || (aboutDraft && uploadClaim.test(positive));
     });
     if (!claimsSuccess) return reply;
     const keys=[...new Set((words+'\n'+reply).toUpperCase().match(/\b[A-Z]{2,5}-\d{5,}\b/g) ?? [])];
-    const lines:string[]=[];
-    for (const key of keys.slice(0,20)) {
-      const ticket=new TicketIndex(this.db,this.ownerId).get(key);
-      if (ticket?.recordKind!=='draft') { lines.push(key+' · 未找到对应稿单'); continue; }
-      const receipt=this.db.prepare(`SELECT p.state,p.uploaded_revision,j.revision,p.media_id,p.uploaded_account_id,
-          p.uploaded_report_id,p.detail FROM operations_draft_jobs j
-        LEFT JOIN operations_publications p ON p.owner_id=j.owner_id AND p.draft_id=j.draft_id
-        WHERE j.owner_id=? AND j.draft_id=?`).get(this.ownerId,ticket.recordId);
-      const confirmed=receipt?.state==='published' && receipt.uploaded_revision===receipt.revision &&
-        receipt.media_id && receipt.uploaded_account_id && receipt.uploaded_report_id;
-      const status=confirmed ? '当前版本有公众号草稿箱上传回执' :
-        receipt?.state==='publishing' ? '正在上传，等待回执' :
-        String(receipt?.detail).includes('draft/update 返回 40007') ? '更新失败（40007），请核对原草稿和封面素材' :
-        '当前版本没有可核验的上传成功回执';
-      lines.push(key+' · '+status);
-    }
-    return lines.length ? lines.join('\n') : '暂时无法逐篇确认公众号草稿箱的上传结果。请提供稿单号，我会逐篇核对。';
+    return draftReceiptLines(this.db,this.ownerId,keys);
   }
 
   private handleLocalMessage(id: string, words: string) {
     if (localStatusRequests.some(text => text === words)) return this.answerLocalStatus(id);
+    const receipt = draftReceiptQuery(this.db,this.ownerId,words);
+    if (receipt !== undefined) return this.answerLocalMessage(id,receipt);
     if (/^\/(?:派单状态|work-status)(?:\s|$)/i.test(words)) {
       const op=/^\/(?:派单状态|work-status)\s+(secretary-local-[a-f0-9]{64})$/i.exec(words)?.[1];
       if (!op) return this.answerLocalMessage(id,'用法：/派单状态 原请求编号。只核对，不重新派单。');
