@@ -34,6 +34,7 @@ MUST 表示必要条件；SHOULD 表示推荐且偏离需 ADR。领域状态以 
 
 ## 设计提案
 
+- [每周运营：公众号原创与已有项目](proposals/weekly-owner-operations.md)：精选与原创双轨、单项目推进、经营简报和首周验收。
 - [Pika 对话与 Work 执行分离（v2）](proposals/pika-work-v2.md)：总架构、消息时序、后台领单与端到端验收。
 
 ## 评审记录
