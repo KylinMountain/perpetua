@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
+import { zstdCompressSync } from 'node:zlib';
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
@@ -24,7 +26,7 @@ const capabilities = { persistent: true, historyReadable: false, resumable: true
 const checkpoint = { afterSeq: 104, promptDigest: 'd'.repeat(64) };
 const readOnlyAnswer = text => JSON.stringify({ kind:'answer',text });
 
-async function system(t) {
+async function system(t,{firstNative,observe}={}) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'pika-recovery-v2-'));
   const workspace = join(root, 'secretary');
   await mkdir(workspace);
@@ -71,7 +73,7 @@ async function system(t) {
   const calls = [], observations = [];
   let respond, duringProbe, quota, selectedAgent=agent;
   function recordTurn(input, readOnly) {
-    const nativeSessionId = input.sessionId ?? 'pika-fixture-dsh-' + (calls.length + 1);
+    const nativeSessionId = input.sessionId ?? (!calls.length && firstNative || 'pika-fixture-dsh-' + (calls.length + 1));
     calls.push({ sessionId: input.sessionId, nativeSessionId, workspace: input.workspace,
       kind: input.agent.kind, prompt: input.prompt, readOnly });
     input.turn?.onNative?.({ backend: 'dsh', cwd: input.workspace, nativeSessionId, capabilities });
@@ -84,6 +86,7 @@ async function system(t) {
       observeDshTurn: async (sessionId, exact) => {
         observations.push({ sessionId, checkpoint: exact });
         await duringProbe?.();
+        if (observe) return observe(sessionId,exact);
         return firstSettled ? { state: 'completed', text: '第一轮的晚到答复：原任务并未创建工单。' } : undefined;
       },
       sessionRunning: async () => undefined,
@@ -280,9 +283,15 @@ test('Pika v2: the fresh read-only answer never activates the uncertain predeces
   assert.equal(s.calls.length, 2);
 });
 
-async function localRecoveryDaemon(root, dbPath, { selectedModel = true, readOnlyReply } = {}) {
+async function localRecoveryDaemon(root, dbPath, { selectedModel = true, readOnlyReply, journal } = {}) {
   const home = join(root, 'fixture-home'), file = join(root, 'fixture-dsh-invocation.json');
   await mkdir(home);
+  if (journal) {
+    const directory=join(home,'.dsh','sessions','fixture',journal[0].id);
+    await mkdir(directory,{recursive:true});
+    await writeFile(join(directory,'session.v4.jsonl.zstd'),
+      zstdCompressSync(Buffer.from(journal.map(frame=>JSON.stringify(frame)+'\n').join(''))));
+  }
   const modelDirectory = join(home, '.dsh', 'profiles', 'desktop');
   await mkdir(modelDirectory, { recursive: true });
   if (selectedModel) {
@@ -1201,4 +1210,90 @@ test('Pika v2: a silent turn after a refused command tells the owner what the sy
   const [message]=secretary.messages(1,id);
   assert.match(message.reply,/办理时系统回复：/);
   assert.match(message.reply,/这轮没有重跑/);
+});
+
+test('Pika v2 loopback: a restarted daemon verifies a V4 refusal and replies to the original Web message once',
+  {timeout:25_000},async t=>{
+  const id='session-98765432-1234-1234-abcd-1234567890ab', messageId='qa-capacity';
+  const s=await system(t,{firstNative:id}),first=s.secretaryInstance();
+  s.responder(async(_,sessionId)=>({text:'Prior reply.',sessionId}));
+  first.say('Prior question.','primer');
+  assert.equal(await first.answerNext(),true);
+  let submitted;
+  s.responder(async input=>{
+    submitted=input.prompt+'\n\n[Perpetua 本轮回执标识：fixture]';
+    input.turn.onDshTurn({afterSeq:20,promptDigest:createHash('sha256').update(submitted).digest('hex')});
+    throw new Error('lost desktop response');
+  });
+  const message={messageId,text:'Continue the same conversation.'};
+  first.say(message.text,messageId);
+  assert.equal(await first.answerNext(),false);
+  const step={turn:101,step:1};
+  const journal=[
+    {type:'session',version:4,id},
+    {seq:21,type:'turn/start',data:{turn:101}},
+    {seq:22,type:'step/start',data:step},
+    {seq:23,type:'user/message',data:{role:'user',content:[{type:'text',text:submitted}]}},
+    {seq:24,type:'assistant/attempt',data:{...step,stream:[
+      {chunk:{type:'usage',usage:{totalTokens:0}}},{chunk:{type:'finish',reason:{kind:'error'}}}]}},
+    {seq:25,type:'step/end',data:step},
+    {seq:26,type:'turn/end',data:{turn:101,reason:{kind:'error',error:{
+      message:'sun API error (400): {"code":"session_turn_limit_exceeded"}'}}}},
+  ];
+  const server=await s.startDaemon({journal,readOnlyReply:'Verified successor.'});
+  const path='/v1/secretary/messages';
+  await server.until('renewal from V4 journal',async()=>{
+    const receipt=await server.request(path+'/'+messageId+'/receipt');
+    assert.notEqual(receipt.replyState,'failed',JSON.stringify((await server.request(path)).messages));
+    return receipt.replyState==='answered';
+  });
+  assert.equal((await server.request(path,message)).receipt.replyState,'answered');
+  const rows=(await server.request(path)).messages.filter(row=>row.id===messageId);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].reply,'Verified successor.');
+  const invocation=await server.invocation();
+  assert.equal(invocation.resumes,false);
+  assert.match(invocation.prompt,/Prior reply/);
+  assert.match(invocation.prompt,/Continue the same conversation/);
+  assert.deepEqual((await server.request('/v1/tickets')).cards,[]);
+});
+
+test('Pika v2: a disconnected successor keeps the original roster for read-only follow-up and late proof',
+  {timeout:15_000},async t=>{
+  let oldId,late;
+  const s=await system(t,{observe:async id=>id===oldId ? {state:'idle',turnLimit:'before_work'} : late});
+  const first=s.secretaryInstance();
+  s.responder(async(_,sessionId)=>({text:'Prior context.',sessionId}));
+  s.say(first,'evt-old','Same thread history.');
+  await first.answerNext();
+  oldId=s.calls[0].nativeSessionId;
+  s.say(first,'evt-foreign','UNRELATED_BINDING',undefined,'previous');
+  await first.answerNext();
+  s.responder(async(input,sessionId)=>{
+    input.turn.onDshTurn(checkpoint);
+    if (sessionId!==oldId) throw new Error('lost successor');
+  });
+  const original=s.say(first,'evt-limit','Continue the same conversation.');
+  assert.equal(await first.answerNext(),false);
+  assert.equal(s.calls.length,4);
+  const fresh=s.calls.at(-1);
+  assert.equal(fresh.sessionId,null);
+  assert.match(fresh.prompt,/Same thread history/);
+  assert.doesNotMatch(fresh.prompt,/UNRELATED_BINDING/);
+  const resumed=await s.reopen();
+  s.responder(async(_,sessionId)=>({text:readOnlyAnswer('Read only.'),sessionId}));
+  const next=s.say(resumed,'evt-follow','Just a question.');
+  await resumed.answerNext();
+  assert.equal(resumed.messageReceipt(original).replyState,'needs_reconciliation');
+  assert.equal(resumed.messageReceipt(next).replyState,'answered');
+  assert.equal(s.calls.at(-1).readOnly,true);
+  late={state:'completed',text:'Late successor reply.'};
+  assert.equal(await resumed.reconcileReadOnlyOwnerTurns(),true);
+  assert.equal(s.observations.at(-1).sessionId,fresh.nativeSessionId);
+  assert.equal(resumed.messages(1,original)[0].reply,'Late successor reply.');
+  assert.equal(s.calls.length,5);
+  s.responder(async(_,sessionId)=>({text:'Done.',sessionId}));
+  s.say(resumed,'evt-final','Next message.');
+  assert.equal(await resumed.answerNext(),true);
+  assert.match(s.calls.at(-1).prompt,/Late successor reply/);
 });

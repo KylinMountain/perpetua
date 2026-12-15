@@ -344,6 +344,17 @@ test('a moved operations directory gets a distinct DSH title without moving olde
   assert.deepEqual(names,[],'resuming a session never renames the workspace');
 });
 
+test('automatic DSH renewal cannot fall back to the unconfigured paid headless model',async t=>{
+  const {root,cwd}=await fixture(t,'renew-secretary');
+  const bin=await fakeCli(root,"throw new Error('unexpected launch')");
+  const previous=process.env.DSH_HOME;
+  process.env.DSH_HOME=join(root,'empty-dsh-home');
+  t.after(()=>{if(previous===undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME=previous;});
+  await assert.rejects(runAgentSession({agent:{kind:'dsh',bin},mode:'secretary',cwd,prompt:'Continue.',
+    turn:{requireSelectedDshModel:true},connectDesktop:async()=>undefined}),/没有调用别的模型/);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+});
+
 test('the live read-only secretary runner uses a fresh headless DSH call and does not grant application tools',async t=>{
   const {root,cwd}=await fixture(t,'readonly-secretary');
   const bin=await fakeCli(root,

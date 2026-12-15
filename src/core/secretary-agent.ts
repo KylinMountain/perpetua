@@ -178,6 +178,10 @@ const liveReadOnlyGraceMs = 8_000;
 type LiveDshOwnerTurn = {operationId:string;sessionRef:string;employeeId:string;
   prepared?:NonNullable<SessionUse['dshCheckpoint']>;
   acceptedAt?:number;};
+const renewedTurnId=(operationId:string)=>'secretary-renew:'+presentationDigest(operationId);
+type Renewal={original:string; predecessor:string;employeeId:string};
+// Both attempts belong to the original roster. Only the native use gets a new ID.
+const rosterOperationSql=`CASE WHEN u.operation_id LIKE 'secretary-renew:%' THEN u.execution_ref ELSE u.operation_id END`;
 const readOnlyOperationPrefix='secretary-readonly:';
 const liveReadOnlyOperationPrefix='secretary-live-readonly:';
 const readOnlyReply=z.discriminatedUnion('kind',[
@@ -882,13 +886,17 @@ export class SecretaryAgent {
               relativePath:'session-history/'+session.sessionRef+'/'+presentationDigest(use.operationId)+'/output.txt',
               content:observed.text,mediaType:'text/plain'}).id;
           }
-          const reconciled=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
-            evidence:observed.state==='failed'?(observed.reason==='rate_limited'?'秘书自动核对：DSH 已确认对应回合以限流结束。':'秘书自动核对：DSH 已确认对应回合以图片拒收结束。')
+          const turnLimit=observed.state==='idle' ? observed.turnLimit : undefined;
+          const failureCode=observed.state==='failed' ? observed.reason
+            : observed.state==='idle' && observed.adapterUnavailable ? 'no_adapter'
+            : turnLimit ? 'dsh_turn_limit' : undefined;
+          const failureReasons={rate_limited:'限流',image_unscreenable:'图片拒收',no_adapter:'模型不可用',dsh_turn_limit:'会话轮数上限'};
+          const reconciled=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,failureCode,
+            evidence:failureCode ? '秘书自动核对：DSH 已确认对应回合结束，原因：'+failureReasons[failureCode]+'。'
               :'秘书自动核对：DSH 已确认对应回合结束。',
-            ...(observed.state==='failed'?{failureCode:observed.reason}:{}),
+            ...(turnLimit?{checkpoint:{turnLimit,...use.dshCheckpoint}}:{}),
             ...(outputRef?{outcome:'completed',outputRef}:{})});
           if (reconciled.status!=='recorded') { console.error('[secretary] could not settle '+use.operationId+': '+reconciled.reason); continue; }
-          if (observed.state==='idle' && observed.adapterUnavailable) registry.retireSession(session.sessionRef,'no_adapter');
           this.forgetTurnPid(use.operationId,session.cwd);
           settled=true;
           continue;
@@ -956,11 +964,12 @@ export class SecretaryAgent {
     type Message={ id:string; text:string; reply:string|null; origin:string; rowid:number };
     let messages:Message[];
     if (employeeId && this.config.workspaces) {
-      const uses=this.db.prepare(`SELECT u.operation_id,s.context_snapshot FROM workspace_session_uses u
+      const uses=this.db.prepare(`SELECT ${rosterOperationSql} AS operation_id,s.context_snapshot FROM workspace_session_uses u
         JOIN workspace_sessions s ON s.owner_id=u.owner_id AND s.id=u.session_ref
         WHERE s.owner_id=? AND s.employee_id=? AND s.scope_kind='owner' AND s.task_ref=?
           AND u.state='finished' AND json_extract(u.receipt,'$.outcome')='completed'
-          AND u.operation_id LIKE 'secretary-message:%' ORDER BY u.created_at DESC,u.rowid DESC LIMIT 40`)
+          AND ${rosterOperationSql} LIKE 'secretary-message:%'
+          ORDER BY u.created_at DESC,u.rowid DESC LIMIT 40`)
         .all(this.ownerId,employeeId,'secretary:'+employeeId) as Array<{operation_id:string;context_snapshot:string|null}>;
       const seen=new Map<string,Message>();
       for (const use of uses) {
@@ -996,7 +1005,39 @@ export class SecretaryAgent {
       + JSON.stringify(entries) + '\n[近期对话记录结束]\n' : '';
   }
 
-  private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,armMailbox:()=>Promise<void>,signal?:AbortSignal):Promise<string|undefined> {
+  // A terminal error proves the session is exhausted, not that the owner request
+  // can be sent again. Match durable native proof and check the business ledgers
+  // again inside the successor's launch transaction, after quota admission.
+  private mayRenew(renewal:Renewal) {
+    const old=this.config.workspaces!.sessionForOperation(renewal.original);
+    const use=old?.uses.find(u=>u.operationId===renewal.original);
+    const checkpoint=use?.dshCheckpoint;
+    const proof=use?.receipt?.checkpoint as {turnLimit?:unknown;afterSeq?:unknown;promptDigest?:unknown}|undefined;
+    if (!old || old.sessionRef!==renewal.predecessor || old.employeeId!==renewal.employeeId ||
+        old.scopeKind!=='owner' || old.taskRef!=='secretary:'+renewal.employeeId || old.backend!=='dsh' ||
+        !old.nativeSessionId || old.state!=='unavailable' || old.reason!=='dsh_turn_limit' ||
+        use?.state!=='finished' || use.receipt?.outcome!=='failed' || use.receipt.reason!=='dsh_turn_limit' ||
+        !checkpoint || proof?.turnLimit!=='before_work' || proof.afterSeq!==checkpoint.afterSeq ||
+        proof.promptDigest!==checkpoint.promptDigest) return false;
+    // Never replace a brand-new session; only a previously established context.
+    if (!old.sourceRef?.startsWith('secretary_sessions:') &&
+        !old.uses.some(u=>u.state==='finished' && u.receipt?.outcome==='completed')) return false;
+    return this.untouchedRoster(renewal.original);
+  }
+
+  private untouchedRoster(operationId:string) {
+    const roster=this.exactReadOnlyRoster(operationId);
+    if (!roster || roster.some(row=>row.state!=='thinking')) return false;
+    return !this.db.prepare(`SELECT 1 FROM secretary_turn_members m
+      WHERE m.owner_id=? AND m.operation_id=? AND (
+        EXISTS(SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=m.owner_id AND r.message_id=m.message_id)
+        OR EXISTS(SELECT 1 FROM pika_delegation_bundles b WHERE b.owner_id=m.owner_id AND b.turn_id=m.operation_id)
+        OR EXISTS(SELECT 1 FROM secretary_message_holds h WHERE h.owner_id=m.owner_id AND h.message_id=m.message_id))
+      LIMIT 1`).get(this.ownerId,operationId);
+  }
+
+  private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,armMailbox:()=>Promise<void>,signal?:AbortSignal,
+    renewal?:Renewal):Promise<string|undefined> {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
       if (receipt.outcome!=='completed') {
@@ -1037,6 +1078,10 @@ export class SecretaryAgent {
       if (prior?.state==='unknown' || prior?.state==='launching') throw this.waitForReconciliation();
     }
     if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(prior.receipt); }
+    if (renewal && (assigned.employeeId!==renewal.employeeId || agent.kind!=='dsh' || !this.mayRenew(renewal))) {
+      if (priorSession && prior?.state==='prepared') registry.cancelPrepared(priorSession.sessionRef,{operationId,reason:'renewal_blocked'});
+      throw new SecretaryReplyLost();
+    }
     const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       {agent:TopicAgent['kind'];session_id:string;turns:number}|undefined;
     if (saved) {
@@ -1049,8 +1094,8 @@ export class SecretaryAgent {
       const profile={...team.snapshot(assigned.employeeId,agent.kind),memories:team.memories.recall(assigned.employeeId)};
       const guard={profile};
       return {profile,result:registry.beginSession({operationId,employeeId:assigned.employeeId,scopeKind:'owner',taskRef:'secretary:'+assigned.employeeId,
-        executionRef:operationId,backend:agent.kind,cwd:this.workspace(),
-        mode:'auto',
+        executionRef:renewal?.original ?? operationId,backend:agent.kind,cwd:this.workspace(),
+        ...(renewal ? {mode:'new',predecessorSessionRef:renewal.predecessor,reason:'dsh_turn_limit_successor'} : {mode:'auto'}),
         contextDigest:presentationDigest(guard),contextSnapshot:guard})};
     };
     let {result:prepared}=freeze();
@@ -1074,6 +1119,10 @@ export class SecretaryAgent {
       // Replays and unknown invocations never consume a second provider check or call.
       // Quota admission may await while memory is withdrawn; freeze again afterwards.
       releaseQuota = await acquireDepartmentQuota(this.ownerId, agent.kind, this.config.checkQuota, signal);
+      if (renewal) {
+        const current=this.config.agent();
+        if (current?.kind!==agent.kind || current.bin!==agent.bin) throw new SecretaryReplyLost();
+      }
       refreshed=freeze(); prepared=refreshed.result;
       if (prepared.status==='waiting') throw this.waitForReconciliation();
       if (prepared.status!=='ready') throw new Error('秘书会话暂不可启动：'+(prepared.status==='replayed'?'already_recorded':prepared.reason));
@@ -1086,7 +1135,9 @@ export class SecretaryAgent {
       const member=this.toolMessage && operationId.startsWith('secretary-message:')
         ? this.db.prepare('SELECT rowid,created_at FROM secretary_messages WHERE owner_id=? AND id=?')
           .get(this.ownerId,this.toolMessage.id) : undefined;
-      const history=this.continuationMessages(assigned.employeeId,refreshed.profile.memories);
+      const scope=renewal && this.toolMessage ? this.messageScopeKey(this.toolMessage.id) : undefined;
+      const history=this.continuationMessages(assigned.employeeId,refreshed.profile.memories)
+        .filter(item=>!scope || this.messageScopeKey(item.id)===scope);
       // Use only turns eligible for this employee and effective memory profile.
       // Successors already receive continuationHistory, so do not send the same tail twice.
       const recent=session.nativeSessionId && member && this.toolMessage
@@ -1104,7 +1155,7 @@ export class SecretaryAgent {
       const result=await departmentCall(this.db,this.ownerId,null,'secretary',agent.kind,undefined,async record=>{
         try { await armMailbox(); } catch (error) { mailboxDenied=true; throw error; }
         launched=true;
-        if (agent.kind==='dsh' && operationId.startsWith('secretary-message:')) {
+        if (agent.kind==='dsh' && (renewal || operationId.startsWith('secretary-message:'))) {
           live={operationId,sessionRef:session.sessionRef,employeeId:assigned.employeeId};
           this.activeDshOwnerTurn=live;
         }
@@ -1131,7 +1182,14 @@ export class SecretaryAgent {
         }:undefined;
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
-          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted,onDshTurn,onDshAccepted}});
+          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted,onDshTurn,onDshAccepted,
+            ...(renewal?{requireSelectedDshModel:true}:{})}});
+        // The Desktop no-reply projection loses terminal details. Only a local,
+        // checkpoint-matched journal can upgrade it to a capacity refusal.
+        const nativeId=!output && live?.prepared && (session.nativeSessionId ?? registry.session(session.sessionRef)?.nativeSessionId);
+        const observed=!output && nativeId && live?.prepared
+          ? await (this.config.observeDshTurn ?? readDshJournalTurn)(nativeId,live.prepared).catch(()=>undefined) : undefined;
+        const turnLimit=observed?.state==='idle' ? observed.turnLimit : undefined;
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
@@ -1139,13 +1197,16 @@ export class SecretaryAgent {
         // The turn returned, so it is over: no reply is a failed turn, not an unknown one that would block the
         // secretary's later turns until someone reconciles it.
         const finished=registry.finishSession(session.sessionRef,{operationId,outcome:output===undefined?'failed':'completed',outputRef,
-          ...(output===undefined?{reason:'no_reply'}:{}),
-          evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},checkpoint:{inputRef}});
+          ...(output===undefined?{reason:turnLimit?'dsh_turn_limit':'no_reply'}:{}),
+          evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},
+          checkpoint:{inputRef,...(turnLimit?{turnLimit,...live!.prepared}:{})}});
         if (finished.status==='denied') throw new Error(finished.reason);
         this.forgetTurnPid(operationId);
         return output;
       },()=>this.now(),signal,callId=>{
-        const launch=preparedLaunch!(callId);
+        const launch=preparedLaunch!(callId,()=>{
+          if (renewal && !this.untouchedRoster(renewal.original)) throw new SecretaryReplyLost();
+        });
         if (launch.status!=='ready') throw new Error('秘书会话暂不可启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
       },async()=>{ preparedLaunch=registry.prepareLaunch(session.sessionRef,operationId); });
       this.busySince=null;
@@ -1160,13 +1221,15 @@ export class SecretaryAgent {
       const locked=!!session.nativeSessionId && busyError.test(String((error as Error).message));
       // A local CLI that already exited ended this turn. Only an invocation whose end is not known stays unknown.
       const ended=!locked && launched && processExited(error);
+      // Raw subprocess text cannot masquerade as a replay-authorizing failure code.
+      const detail=String((error as Error).message ?? error).slice(0,2000);
       if (mailboxDenied) registry.finishSession(session.sessionRef,{operationId,outcome:'failed',
         reason:'secretary_mailbox_never_armed',checkpoint:{inputRef}});
       else if (!locked && !launched && !signal?.aborted) abandon(error);
       else registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
         reason:locked?'native_session_busy':error instanceof DshPresetRefusal?'dsh_preset_refused':
           error instanceof DshAdapterUnavailable?'no_adapter':(error instanceof DshImageInputRejected||error instanceof DshRateLimited)?error.code
-          :String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
+          :['dsh_turn_limit','dsh_preset_refused'].includes(detail)?'native_error:'+detail:detail,checkpoint:{inputRef}});
       // The registry retires a known image-poisoned context atomically with its failure receipt.
       // An ordinary process failure leaves the conversation; missing native sessions are retired separately.
       if (ended && session.nativeSessionId && missingSession.test(String((error as Error).message))) registry.retireSession(session.sessionRef,'native_session_missing');
@@ -1185,13 +1248,21 @@ export class SecretaryAgent {
     if (this.busySince !== null && this.now() - this.busyCheckedAt < busyRetryMs) throw new SessionBusy();
     if (this.reconciliationCheckedAt !== null && this.now() - this.reconciliationCheckedAt < busyRetryMs) throw new SessionReconciliationPending();
     if (this.config.workspaces) {
-      try { return await this.trackedAgentTurn(agent,prompt,operationId,armMailbox,signal); }
+      let result:string|undefined;
+      try { result=await this.trackedAgentTurn(agent,prompt,operationId,armMailbox,signal); }
       catch (error) {
         // The failed turn has already retired a session that can no longer be resumed; answer him from a fresh one
         // now instead of making him send the message again.
         if (signal?.aborted || !(error instanceof DshPresetRefusal)) throw error;
         return this.trackedAgentTurn(agent,prompt,'secretary-preset:'+presentationDigest(operationId),armMailbox,signal);
       }
+      if (result!==undefined || signal?.aborted || this.toolMessage?.origin!=='owner') return result;
+      const previous=this.config.workspaces.sessionForOperation(operationId);
+      if (!previous?.employeeId || previous.reason!=='dsh_turn_limit') return;
+      // The attempt ID survives daemon restarts. Always settle a previous
+      // successor first, even if it may have performed tools or changed state.
+      const renewal={original:operationId,predecessor:previous.sessionRef,employeeId:previous.employeeId};
+      return this.trackedAgentTurn(agent,prompt,renewedTurnId(operationId),armMailbox,signal,renewal);
     }
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       { agent: string; session_id: string; turns: number } | undefined;
@@ -2991,6 +3062,36 @@ export class SecretaryAgent {
       +'。这里只确认工单登记，其他结果未确认。这轮没有重跑。';
   }
 
+  // A refused continuation must not erase a committed business action. On
+  // restart, use exact command IDs, not the owner's words or today's project state.
+  private limitActionReply(operationId:string,performed:SecretaryAction[]=[]) {
+    const session=this.config.workspaces?.sessionForOperation(operationId);
+    if (!session?.uses.some(u=>u.operationId===operationId && u.receipt?.reason==='dsh_turn_limit') ||
+        !this.exactReadOnlyRoster(operationId)) return;
+    const actions=performed.filter(item=>item.status==='done');
+    if (!actions.length) {
+      const rows=this.db.prepare(`SELECT d.project_id,p.title,
+          CASE WHEN d.type='ResumeProject' THEN 'resume' ELSE a.kind END AS kind
+        FROM secretary_turn_members m JOIN secretary_tool_receipts r
+          ON r.owner_id=m.owner_id AND r.message_id=m.message_id
+        JOIN decisions d ON d.actor_id=r.owner_id AND d.command_id=r.operation_id AND d.verdict='allow'
+        JOIN projects p ON p.owner_id=d.actor_id AND p.id=d.project_id
+        LEFT JOIN project_directives a ON a.owner_id=d.actor_id AND a.project_id=d.project_id AND a.directive_id=d.command_id
+        WHERE m.owner_id=? AND m.operation_id=? AND m.origin='owner'
+          AND (r.state='started' OR (r.state='completed' AND json_extract(r.response,'$.ok')=1))
+          AND (d.type='ResumeProject' OR (d.type='RecordProjectDirective' AND a.kind IN ('pause','continue','stop')))
+        ORDER BY r.rowid LIMIT 20`).all(this.ownerId,operationId);
+      const labels={pause:'暂停',resume:'恢复',continue:'继续推进',stop:'不再推进'};
+      for (const row of rows) {
+        const type=row.kind as keyof typeof labels;
+        actions.push({type,projectId:String(row.project_id),label:labels[type]+'「'+row.title+'」',status:'done'});
+      }
+    }
+    if (!actions.length) return;
+    const facts=actions.slice(0,8).map(item=>item.label.slice(0,150)).join('；');
+    return {actions,reply:'DSH 原会话达到轮数上限。本轮已核实的操作：'+facts+'。其他结果未确认，不重复办理。'};
+  }
+
   private stoppedReply(operationId: string, batch: readonly { text: string; origin: string }[], includeTicketFacts=true) {
     if (batch[0]?.origin !== 'owner') return '这次部门汇报没能生成完整答复，没有自动重跑。';
     // The recovered roster is authoritative. A durable domain decision and the matching tool operation
@@ -3082,6 +3183,11 @@ export class SecretaryAgent {
       return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+refused+'这轮没有重跑。';
     }
     const what=refs.length ? refs.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';
+    const registry=this.config.workspaces;
+    if (registry?.sessionForOperation(operationId)?.uses.some(u=>u.operationId===operationId && u.receipt?.reason==='dsh_turn_limit')) {
+      const renewed=registry.sessionForOperation(renewedTurnId(operationId));
+      return 'DSH 原会话达到轮数上限。'+(renewed?'已尝试新会话，仍未确认结果，不再重发。':'未确认这条消息是否已执行，没有自动重发。')+refused;
+    }
     return what+'，结果未能确认。'+refused+'这轮没有重跑，以免重复办事。';
   }
 
@@ -3125,7 +3231,7 @@ export class SecretaryAgent {
         AND m.origin='owner' AND m.rowid<here.rowid AND m.state='answered' ORDER BY m.rowid DESC LIMIT 8`)
       .all(id,this.ownerId,origin.channel!,origin.account!,origin.binding!,...thread.args).reverse();
     const proof=this.db.prepare(`SELECT s.context_snapshot FROM secretary_turn_members r
-      JOIN workspace_session_uses u ON u.owner_id=r.owner_id AND u.operation_id=r.operation_id
+      JOIN workspace_session_uses u ON u.owner_id=r.owner_id AND ${rosterOperationSql}=r.operation_id
       JOIN workspace_sessions s ON s.owner_id=u.owner_id AND s.id=u.session_ref
       WHERE r.owner_id=? AND r.message_id=? AND s.employee_id=? AND s.scope_kind='owner' AND s.task_ref=?
         AND u.state='finished' AND json_extract(u.receipt,'$.outcome')='completed'`);
@@ -3206,15 +3312,16 @@ export class SecretaryAgent {
     for (const session of sessions) {
       if (session.backend!=='dsh' || session.scopeKind!=='owner') continue;
       for (const use of session.uses) {
-        if ((use.state!=='unknown' && use.state!=='launching') || !use.dshCheckpoint || !session.nativeSessionId ||
-          !use.operationId.startsWith('secretary-message:')) continue;
+        if ((use.state!=='unknown' && use.state!=='launching') || !use.dshCheckpoint || !session.nativeSessionId) continue;
+        const rosterId=use.executionRef && renewedTurnId(use.executionRef)===use.operationId ? use.executionRef : use.operationId;
+        if (!rosterId.startsWith('secretary-message:')) continue;
         if (live) {
           if (use.operationId!==live.operationId || session.sessionRef!==live.sessionRef || use.state!=='launching' ||
               live.acceptedAt===undefined || this.activeDshOwnerTurn!==live ||
               live.prepared?.afterSeq!==use.dshCheckpoint.afterSeq || live.prepared.promptDigest!==use.dshCheckpoint.promptDigest)
             continue;
         } else if (this.activeDshOwnerTurn?.operationId===use.operationId) continue;
-        const roster=this.exactReadOnlyRoster(use.operationId);
+        const roster=this.exactReadOnlyRoster(rosterId);
         if (!roster) continue;
         const last=Math.max(...roster.map(row=>row.message_order!));
         const source=this.db.prepare('SELECT channel,account,binding,thread FROM pika_message_sources WHERE owner_id=? AND message_id=?')
@@ -3255,7 +3362,7 @@ export class SecretaryAgent {
           if (!live) {
             const hold=this.db.prepare(`INSERT OR IGNORE INTO secretary_message_holds(owner_id,message_id,operation_id,reason,created_at)
               SELECT owner_id,id,?,?,? FROM secretary_messages WHERE owner_id=? AND id=? AND state='thinking'`);
-            for (const row of roster) hold.run(use.operationId,nativeOwnerHold,this.now(),this.ownerId,row.message_id);
+            for (const row of roster) hold.run(rosterId,nativeOwnerHold,this.now(),this.ownerId,row.message_id);
           }
           return true;
         });
@@ -3384,9 +3491,9 @@ export class SecretaryAgent {
     const next=this.db.prepare(`WITH candidates(operation_id) AS (
       SELECT operation_id FROM secretary_message_holds WHERE owner_id=? AND reason=?
       UNION
-      SELECT u.operation_id FROM workspace_session_uses u JOIN workspace_sessions s
+      SELECT b.turn_id FROM workspace_session_uses u JOIN workspace_sessions s
         ON s.owner_id=u.owner_id AND s.id=u.session_ref
-      JOIN pika_delegation_bundles b ON b.owner_id=u.owner_id AND b.turn_id=u.operation_id
+      JOIN pika_delegation_bundles b ON b.owner_id=u.owner_id AND b.turn_id=${rosterOperationSql}
       WHERE u.owner_id=? AND u.state IN ('unknown','launching') AND s.backend='dsh'
         AND s.scope_kind='owner' AND s.task_ref='secretary:' || s.employee_id
     ) SELECT operation_id FROM candidates WHERE operation_id>? ORDER BY operation_id LIMIT 1`);
@@ -3395,14 +3502,16 @@ export class SecretaryAgent {
     if (!hold) return false;
     const operationId=String(hold.operation_id), roster=this.exactReadOnlyRoster(operationId);
     this.heldDshAfter=operationId;
-    if (this.activeDshOwnerTurn?.operationId===operationId) return false;
-    const session=registry.sessionForOperation(operationId);
+    const renewedId=renewedTurnId(operationId), renewed=registry.sessionForOperation(renewedId);
+    const nativeOperation=renewed ? renewedId : operationId;
+    if (this.activeDshOwnerTurn?.operationId===nativeOperation) return false;
+    const session=renewed ?? registry.sessionForOperation(operationId);
     if (!roster || !session || session.backend!=='dsh' || session.scopeKind!=='owner' ||
         !session.employeeId || session.taskRef!=='secretary:'+session.employeeId) return false;
-    let use=session.uses.find(row=>row.operationId===operationId);
+    let use=session.uses.find(row=>row.operationId===nativeOperation);
     if (use?.state!=='finished') {
       await this.settleStuckTurns(registry,session.employeeId,{session,use});
-      use=registry.sessionForOperation(operationId)?.uses.find(row=>row.operationId===operationId);
+      use=registry.sessionForOperation(nativeOperation)?.uses.find(row=>row.operationId===nativeOperation);
     }
     if (signal?.aborted || use?.state!=='finished' || !use.receipt) return false;
     const receipt=use.receipt;
@@ -3428,9 +3537,10 @@ export class SecretaryAgent {
       return Boolean(this.existingWork(id) ?? this.recoveredIntake('research',id) ?? this.recoveredIntake('draft',id));
     });
     const confirmed=this.delegationReply(operationId) ?? (accepted ? fallback() : undefined);
-    const finalReply=confirmed || nativeReply;
+    const partial=!confirmed && !nativeReply ? this.limitActionReply(operationId) : undefined;
+    const finalReply=confirmed || nativeReply || partial?.reply;
     this.governance.departmentTransaction(()=>{
-      const write=this.db.prepare(`UPDATE secretary_messages SET state=?,reply=?,answered_at=?
+      const write=this.db.prepare(`UPDATE secretary_messages SET state=?,reply=?,answered_at=?,actions=coalesce(?,actions)
         WHERE owner_id=? AND id=? AND state='thinking' AND EXISTS(SELECT 1 FROM secretary_message_holds
           WHERE owner_id=? AND message_id=? AND operation_id=? AND reason=?)`);
       const remove=this.db.prepare('DELETE FROM secretary_message_holds WHERE owner_id=? AND message_id=? AND operation_id=? AND reason=?');
@@ -3438,8 +3548,9 @@ export class SecretaryAgent {
       if (last.state==='thinking') {
         const text=finalReply || fallback();
         for (const row of roster) {
-          if (row.state==='thinking') write.run(finalReply?'answered':'failed',row===last?text:null,this.now(),this.ownerId,
-            row.message_id,this.ownerId,row.message_id,operationId,nativeOwnerHold);
+          if (row.state==='thinking') write.run(finalReply?'answered':'failed',row===last?text:null,this.now(),
+            row===last && partial ? JSON.stringify(partial.actions) : null,this.ownerId,row.message_id,
+            this.ownerId,row.message_id,operationId,nativeOwnerHold);
         }
       }
       for (const row of roster) remove.run(this.ownerId,row.message_id,operationId,nativeOwnerHold);
@@ -3599,6 +3710,12 @@ export class SecretaryAgent {
       }
       let text: string | undefined;
       const performed: SecretaryAction[] = [];
+      const finishPartial=()=>{
+        const partial=this.limitActionReply(operationId,performed);
+        if (!partial) return false;
+        finish('answered',partial.reply,partial.actions);
+        return true;
+      };
       // A runtime observer must never throw: a broken secretary directory fails this message, not the daemon.
       try {
         await this.prepare();
@@ -3652,6 +3769,7 @@ export class SecretaryAgent {
         if (bundleReply) { finish('answered',bundleReply); return true; }
         const accepted=this.ordinaryAcceptedReply(operationId);
         if (accepted) { finish('answered',accepted,performed); return true; }
+        if (finishPartial()) return true;
         finish('failed', error instanceof Error && processExited(error) && missingSession.test(error.message)
           ? '原会话无法续接，已保留操作记录。请核对本轮结果，下一条消息将使用新会话。'
           : error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch,false)
@@ -3668,6 +3786,7 @@ export class SecretaryAgent {
       if (!text?.trim() || workingNotes(text)) {
         const accepted=this.ordinaryAcceptedReply(operationId);
         if (accepted) { finish('answered',accepted,performed); return true; }
+        if (finishPartial()) return true;
         if (performed.some(item => item.status === 'done')) {
           // Legacy non-intake actions can still provide an in-process action card.
           finish('answered', '这轮没有生成完整答复，已记录的操作见下方。', performed);

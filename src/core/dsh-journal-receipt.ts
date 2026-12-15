@@ -13,8 +13,8 @@ const maxDecodedBytes = 64 * 1024 * 1024;
 type Message = { role?: string; source?: { kind?: string; form?: unknown; summary?: unknown }; content?: Array<{ type?: string; text?: string }> };
 type Frame = {
   seq: number; type: string; id?: string; version?: number;
-  data?: Message & { turn?: number; message?: Message; reason?: unknown;
-    stream?: Array<{ chunk?: { reason?: unknown } }> };
+  data?: Message & { turn?: number; step?: number; message?: Message; reason?: unknown;
+    stream?: Array<{ chunk?: { type?: string; usage?: Record<string,unknown>; reason?: unknown } }> };
 };
 
 /** Find one standard Zstandard frame (RFC 8878 §3.1); libzstd still validates/decodes it.
@@ -85,6 +85,43 @@ function typedImageFailure(reason: unknown): boolean {
   return imageRejection(reason) || [fields.error, fields.failure].some(imageRejection);
 }
 
+// This is a session-capacity rejection, not a quota 429. Never infer it from a turn
+// number, a tool response, or prose mentioning the provider's current limit.
+function sessionTurnLimit(error: unknown): boolean {
+  const value=error as {code?:unknown;message?:unknown}|null;
+  const code='session_turn_limit_exceeded', prefix='sun API error (400): ';
+  if (value?.code===code) return true;
+  if (typeof value?.message!=='string' || !value.message.startsWith(prefix)) return false;
+  try { return JSON.parse(value.message.slice(prefix.length))?.code===code; }
+  catch { return false; }
+}
+
+// Only a complete V4 first step may prove that a fresh session is safe. Keep
+// constant state even on long turns. A new/unknown frame invalidates the proof.
+type FirstStep = 'start'|'attempt'|'end'|'refused'|undefined;
+function advanceFirstStep(at:FirstStep, event:Frame, turn:number, admitted:boolean):FirstStep {
+  const data=event.data;
+  if (!at || (data?.turn!==undefined && data.turn!==turn)) return;
+  if (event.type==='agent/inbox/spliced' || event.type==='user/message')
+    return at==='start'||at==='attempt' ? at : undefined;
+  if (data?.turn!==turn || data.step!==1) return;
+  if (at==='start' && event.type==='step/start') return 'attempt';
+  if (at==='attempt' && admitted && event.type==='assistant/attempt') {
+    const stream=data.stream;
+    if (!Array.isArray(stream) || stream.length!==2) return;
+    const usage=stream[0]?.chunk, finish=stream[1]?.chunk;
+    if (usage?.type!=='usage' || usage.usage?.totalTokens!==0 ||
+        Object.entries(usage.usage).some(([key,value])=>/tokens$/i.test(key) && value!==0)) return;
+    const reason=reasonFields(finish?.reason);
+    // Some V4 streams carry just the error kind. If details are present, they
+    // must agree with the structured turn/end refusal; never prefer one over the other.
+    if (finish?.type==='finish' && reason.kind==='error' && reason.failure===undefined &&
+        !dshAdapterUnavailable(reason) && !dshTerminalRateLimit(reason) && !typedImageFailure(reason) &&
+        (reason.error===undefined || sessionTurnLimit(reason.error))) return 'end';
+  }
+  if (at==='end' && event.type==='step/end') return 'refused';
+}
+
 type LiveJournalActivity = { readonly minimumSeq: number };
 
 function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnCheckpoint,
@@ -94,13 +131,16 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
   let turn: number | undefined, users = 0, ours = false, answer: Message | undefined, finals: string[] = [];
   let lastAttemptImageRejected = false, priorSeq = -1, expected = checkpoint.afterSeq + 1;
   let activity = false, ambiguousActivity = false;
+  let firstStep:FirstStep;
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq <= priorSeq) return;
     priorSeq = event.seq;
     if (event.seq <= checkpoint.afterSeq) continue;
     if (event.seq !== expected++) return; // A missing frame could hide another user message.
     const data = event.data;
+    if (turn!==undefined && event.type!=='turn/end') firstStep=advanceFirstStep(firstStep,event,turn,ours);
     if (event.type === 'turn/start') {
+      firstStep='start';
       if (ours) return; // Matching admission without that turn's end is never an outcome.
       turn = Number.isSafeInteger(data?.turn) ? data!.turn : undefined;
       users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false; finals = [];
@@ -147,6 +187,9 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
         if (dshTerminalRateLimit(data.reason)) return { state:'failed',reason:'rate_limited' };
         if (typedImageFailure(data.reason) || (!reason.error && !reason.failure && lastAttemptImageRejected))
           return { state: 'failed', reason: 'image_unscreenable' };
+        if (reason.kind==='error' && sessionTurnLimit(reason.error))
+          return {state:'idle',turnLimit:!ambiguousActivity && reason.failure===undefined && firstStep==='refused'
+            ? 'before_work' : 'uncertain'};
         // The matched local prefix ends here. A later unrelated crash or torn append cannot undo this receipt.
         return { state: 'idle' };
       }
