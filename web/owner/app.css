@@ -715,39 +715,104 @@ select option { background:var(--surface-2); color:var(--ink) }
 .feishu-qr img { width: 200px; height: 200px; padding: 8px; background: #fff; border-radius: 8px; }
 #feishu-pairing strong { font-size: 22px; letter-spacing: 4px; font-variant-numeric: tabular-nums; }
 
-/* 工单 board: Multica's columns side by side; cards link to the ticket, draft or idea */
-.board-filters { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px }
-.board-filters select { width:auto; min-width:160px }
-.board-departments { display:flex; gap:6px }
-.board-departments .chip { font-size:12px; padding:3px 10px }
-.board-departments .chip.active { background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line) }
-.ticket-board { display:grid; grid-template-columns:repeat(6, minmax(200px, 1fr)); gap:12px; overflow-x:auto; padding-bottom:8px; align-items:start }
-.board-column { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:10px; min-height:120px }
-.board-column h2 { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:600; margin:0 0 10px; color:var(--muted) }
-.board-column.in_review h2, .board-column.blocked h2 { color:var(--attn) }
-.board-column.in_progress h2 { color:var(--accent) }
-.board-column-count { font-weight:500; font-size:12px; color:var(--faint) }
-.board-card { display:block; text-decoration:none; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 10px; margin-bottom:8px }
-.board-card:hover { border-color:var(--line-strong) }
-.board-card.needs { border-left:2px solid var(--attn) }
-.board-card.working { border-left:2px solid var(--accent) }
-.board-card.done { opacity:.7 }
+/* The Owner's queues: keep attention and blocked work within reach on a narrow screen. */
+#board { display:block; padding:0 28px 36px; min-height:0; container-type:inline-size }
+.board-toolbar, .board-filters, .board-departments, #board-priorities { display:flex; align-items:center; gap:8px }
+.board-toolbar { border-bottom:1px solid var(--line); gap:14px }
+#board-priorities { gap:22px; margin-right:auto }
+#board-priorities button {
+  display:flex; align-items:center; gap:6px; font-weight:500; font-size:14px; color:var(--muted);
+  background:none; border:none; border-radius:0; padding:15px 0; border-bottom:2px solid transparent;
+}
+#board-priorities button[aria-pressed="true"] { color:var(--ink); border-bottom-color:var(--accent) }
+#board-priorities button:hover { color:var(--ink) }
+#board-priorities span { padding:2px 6px; border-radius:6px; font:600 12px/1.4 var(--mono) }
+#board-priorities [data-filter="in_review"] span { background:var(--attn-bg); color:var(--attn) }
+#board-priorities [data-filter="blocked"] span { background:var(--red-bg); color:var(--red) }
+#board-updated { font-size:12px; font-variant-numeric:tabular-nums }
+#board-refresh { flex:none; margin-left:-8px }
+#board-refresh:disabled svg { animation:board-spin 1s linear infinite }
+@keyframes board-spin { to { transform:rotate(1turn) } }
+@media (prefers-reduced-motion:reduce) { #board-refresh:disabled svg { animation:none } }
+.board-history-link { white-space:nowrap; font-size:13px; text-decoration:none }
+.board-history-link:hover { text-decoration:underline }
+.board-filters { flex-wrap:wrap; gap:10px; margin:0 0 14px }
+#board .board-filters { margin:18px 0 22px }
+#board-query, #board-project { font-size:13px; height:36px; background-color:var(--surface) }
+#board-query { width:clamp(190px,25%,300px) }
+#board-project { width:clamp(140px,19%,240px); text-overflow:ellipsis }
+.board-departments { gap:2px; padding:3px; border-radius:10px; background:var(--surface); margin-left:auto }
+.board-departments .chip { font-size:13px; padding:3px 10px; background:none; border-color:transparent; color:var(--muted); font-weight:500; border-radius:7px }
+.board-departments .chip[aria-pressed="true"] { background:var(--surface-3); color:var(--ink) }
+#board-warning { color:var(--attn); background:var(--attn-bg); padding:9px 12px; border-radius:8px; margin:0 0 18px; font-size:13px }
+#board-empty { color:var(--muted); padding:12px 0 24px; display:flex; align-items:center; flex-wrap:wrap; gap:12px }
+.ticket-board {
+  display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:24px 20px; align-items:start;
+}
+.board-column { min-width:0; display:grid; gap:10px; --tone:var(--muted) }
+.board-column.in_review { --tone:var(--attn) }
+.board-column.blocked { --tone:var(--red) }
+.board-column.in_progress { --tone:var(--accent) }
+.board-column.todo { --tone:var(--blue) }
+.board-column.done { --tone:var(--green) }
+.board-column h2 { display:flex; align-items:center; gap:9px; font-size:14px; margin:0 0 2px; color:var(--ink) }
+.board-column h2::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--tone) }
+.board-column h2::after { content:''; height:1px; flex:1; background:var(--line-strong) }
+.board-column-count { font-weight:500; font-size:12px; color:var(--muted) }
+.ticket-board.focused .board-column { grid-column:1/-1; grid-template-columns:repeat(auto-fill,minmax(min(100%,310px),1fr)); align-items:start }
+.ticket-board.focused h2 { grid-column:1/-1 }
+.board-card, .board-card-with-action {
+  display:block; min-width:0; text-decoration:none; color:inherit; background:var(--surface); border:1px solid var(--line);
+  border-radius:12px; overflow-wrap:anywhere; transition:border-color .16s, background .16s; scroll-margin-top:68px;
+}
+.board-card { padding:13px 15px }
+.board-card:hover, .board-card-with-action:hover { background:var(--surface-2); border-color:var(--line-strong) }
 .board-card p { margin:0 }
-.board-card-head { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px !important }
-.board-department { font-size:11px; color:var(--faint) }
+.board-card-head { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:7px !important }
+.board-card .ticket-key { color:var(--muted); font-size:12px }
+.board-department { font-size:12px; color:var(--muted); margin-left:auto }
 .board-department.operations { color:var(--blue) }
 .board-department.lab { color:var(--green) }
-.board-card-title { font-size:13px; line-height:1.5; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden }
-.board-card-note { font-size:12px; color:var(--attn); margin-top:2px !important }
-.board-card-facts { font-size:11px; color:var(--muted); margin-top:6px !important }
-.board-card-pulls { font-size:11px; color:var(--blue); margin-top:3px !important }
-.board-card-with-action { margin-bottom:8px }
-.board-card-with-action .board-card { margin-bottom:4px }
-.board-empty { color:var(--faint); font-size:12px; text-align:center; margin:12px 0 }
-#board { display:block; padding:24px 28px; min-height:0 }
+.board-card-title { font-size:15px; font-weight:550; line-height:1.55 }
+.board-card-note { font-size:13px; color:var(--tone,var(--muted)); margin-top:5px !important }
+.board-card-facts { font-size:12px; color:var(--muted); margin-top:10px !important }
+.board-card-pulls { font-size:12px; color:var(--blue); margin-top:3px !important }
+.board-card-with-action .board-card { border:0; background:none; padding-bottom:10px }
+.board-card-with-action button { margin:0 15px 13px }
+.board-empty { color:var(--muted); font-size:13px }
+@container (max-width:880px) {
+  .ticket-board { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .board-departments { margin-left:0 }
+  #board-query { flex:1 }
+}
+@container (max-width:650px) {
+  #board-updated { display:none }
+  .board-departments { width:100% }
+  .board-departments .chip { flex:1 0 auto; padding:6px 4px }
+  #board-query, #board-project { width:44%; height:42px; font-size:16px; padding:6px 8px }
+  #board .board-filters { margin:12px 0 18px }
+  .board-toolbar { gap:8px }
+  #board-priorities { gap:14px }
+  #board-priorities button { font-size:13px; gap:4px; padding:11px 0 }
+  #board-refresh { margin-left:0; width:38px; height:42px }
+  .board-card-with-action button { min-height:40px }
+}
+@container (max-width:560px) {
+  .ticket-board { grid-template-columns:minmax(0,1fr) }
+}
+@container (max-width:345px) {
+  #board-priorities { gap:8px }
+  #board-priorities span { padding:2px 4px }
+  .board-toolbar { gap:4px; flex-wrap:wrap }
+  .board-history-link { font-size:12px }
+}
+@media (max-width:740px) {
+  /* A short result list must not stretch the navigation or move the active filter. */
+  #workspace:has(#board:not([hidden])) { grid-template-rows:auto 1fr }
+  #board { padding:0 14px 32px }
+  .topbar:has(#page-title[data-page="board"]) { padding:8px 14px; min-height:46px }
+}
 
-/* Closed tickets have a bounded separate view, not another scrolling board column. */
-.board-history-link { margin-inline-start:auto; white-space:nowrap }
 #history { display:block; padding:24px 28px; min-height:0 }
 .ticket-history { margin-top:12px }
 .ticket-history .board-filters { align-items:end }

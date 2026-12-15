@@ -154,3 +154,115 @@ test('the workbench shows ten closed cards and opens searchable, paginated histo
   assert.equal(await cards.first().getAttribute('href'), '#/article/record-60');
   assert.deepEqual(pageErrors, []);
 });
+
+test('the board prioritizes attention, scopes search and carries it into full history without writes', { skip: !playwrightModule }, async t => {
+  const { base, drafts } = await fixture(t);
+  Object.assign(drafts.at(-1), issueView('in_review', '重写好了，等你看稿'));
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const writes = [], errors = [];
+  page.on('request', req => { if (req.method() !== 'GET') writes.push(req.url()); });
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(base + '/#/secretary');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('.sidebar a[href="#/tickets"]').click();
+  const board = page.locator('#ticket-board');
+  const review = page.getByRole('button', { name: '待确认 1', exact: true });
+  const blocked = page.getByRole('button', { name: '受阻 1', exact: true });
+  await review.waitFor();
+  assert.equal(await page.locator('#board-count').innerText(), '2');
+  assert.equal(await board.locator('.board-card').first().getAttribute('href'), '#/article/record-100');
+  assert.equal(await board.getByRole('button').count(), 0, 'an unfinished draft cannot be marked published');
+  for (const width of [1440, 820, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await board.evaluate(el => el.scrollWidth === el.clientWidth
+      && document.documentElement.scrollWidth === document.documentElement.clientWidth), 'no horizontal scrolling at ' + width);
+    for (const chip of [review, blocked]) {
+      const box = await chip.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 844);
+    }
+  }
+  const filterY = (await blocked.boundingBox()).y;
+  await blocked.click();
+  assert.equal((await blocked.boundingBox()).y, filterY, 'short results must not stretch the mobile navigation');
+  assert.equal(await board.locator('.board-card').count(), 1);
+  assert.equal(await board.locator('.board-card').getAttribute('href'), '#/tickets/' + key(102));
+  const query = page.getByLabel('搜索看板');
+  await query.fill('needle');
+  await page.getByRole('button', { name: '清除筛选' }).click();
+  assert.equal(await query.inputValue(), '');
+  assert.equal(await board.locator('.board-card').count(), 13);
+  await query.fill(key(100).toLowerCase());
+  assert.equal(await board.locator('.board-card').count(), 1);
+  await page.locator('#board-departments').getByRole('button', { name: '内容创作部' }).click();
+  await page.locator('#board-project').selectOption('current-project');
+  await query.fill('needle 65');
+  await page.getByText('看板里没有匹配的工单。').waitFor();
+  await page.getByRole('link', { name: '查看历史 →' }).click();
+  await page.getByText('第 1 页 · 1 条', { exact: true }).waitFor();
+  assert.equal(await page.locator('#history-project').inputValue(), 'current-project');
+  assert.equal(await page.locator('#history-department').inputValue(), 'operations');
+  assert.equal(await page.locator('#history-query').inputValue(), 'needle 65');
+  assert.equal(await page.locator('#history-cards .board-card').getAttribute('href'), '#/article/record-65');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(errors, []);
+});
+
+test('failed board reads never imply empty work or keep publication actions; reconnect drops old records', { skip: !playwrightModule }, async t => {
+  const { base, drafts } = await fixture(t);
+  Object.assign(drafts.at(-1), issueView('in_review', '在草稿箱，等你群发'), { canConfirmPublication: true });
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(8000);
+  const writes = [];
+  page.on('request', req => { if (req.method() !== 'GET') writes.push(req.url()); });
+  let fail = true;
+  await page.route('**/v1/tickets', route => fail
+    ? route.fulfill({ status: 503, json: { error: 'fixture_unavailable' } }) : route.continue());
+  const connect = async () => {
+    await page.locator('#token').fill(token);
+    await page.getByRole('button', { name: '连接', exact: true }).click();
+  };
+  await page.goto(base + '/#/tickets');
+  await connect();
+  const warning = page.locator('#board-warning'), refresh = page.getByRole('button', { name: '刷新工单' });
+  const confirm = page.getByRole('button', { name: '确认 ' + key(100) + ' 已发表' });
+  const card = page.locator('#ticket-board .board-column.in_review .board-card');
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /未能读取/);
+  assert.equal(await page.locator('#board-empty').isVisible(), false);
+  fail = false;
+  await refresh.click();
+  await confirm.waitFor();
+  assert.match(await card.innerText(), /在草稿箱/);
+  await page.getByLabel('搜索看板').fill(key(100));
+  const original = await card.elementHandle();
+  await Promise.all([page.waitForResponse('**/v1/tickets'), refresh.click()]);
+  await page.locator('#board-refresh:enabled').waitFor();
+  assert.ok(await original.evaluate(el => el.isConnected), 'a poll must not replace unchanged links');
+  await confirm.click();
+  assert.match(await page.locator('#approval-summary').innerText(), /不会发布文章/);
+  fail = true;
+  await page.locator('#approval button[value="apply"]').click();
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /刷新失败.*记录/);
+  assert.equal(await card.isVisible(), true);
+  assert.equal(await confirm.count(), 0);
+  assert.equal(await page.locator('#board-count').isVisible(), false);
+  await page.locator('.sidebar a[href="#/settings"]').click();
+  await page.getByRole('link', { name: '本机连接' }).click();
+  await page.getByRole('button', { name: '断开', exact: true }).click();
+  await connect();
+  await page.locator('.sidebar a[href="#/tickets"]').click();
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /未能读取/);
+  assert.equal(await page.getByLabel('搜索看板').inputValue(), '');
+  assert.equal(await page.locator('#ticket-board .board-card').count(), 0);
+  assert.deepEqual(writes, []);
+});

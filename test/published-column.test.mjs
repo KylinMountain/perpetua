@@ -50,9 +50,11 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
   await once(server,'listening');
   const page=await browser.newPage();
   page.setDefaultTimeout(8000);
+  const active = [['revising','改稿中'], ['uploading_draft','上传草稿中'], ['unrecognized','上传状态待核对']];
   await page.route('**/v1/operations',route=>route.fulfill({json:{
-    drafts:[{directiveId:'upload-only',detail:'仅上传草稿箱',state:'written',status:'in_review'}],
-    publications:[{draftId:'upload-only',phase:'draft_uploaded'}],
+    drafts:[{directiveId:'upload-only',reportId:'chosen',optionId:'article',detail:'仅上传草稿箱',state:'written',status:'in_review'},
+      ...active.map(([phase]) => ({directiveId:phase,detail:'演示文章',state:'written',status:'in_progress'}))],
+    publications:[{draftId:'upload-only',phase:'draft_uploaded'}, ...active.map(([phase]) => ({draftId:phase,phase}))],
     handoffWaits:[{reportId:'report-fixture',ticketKey:'PRE-00123',projectId:'wechat',reason:'editorial_project_unavailable',retryAt:10000}],
     contentReviews:[{draftId:'owner-only',state:'passed'}],
     confirmedPublications:[
@@ -61,6 +63,10 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
       {draftId:'verified-only',title:'仅凭据已发表',confirmedAt:null,publishedAt:3000,articleId:'verified-id',accountId:'account'},
     ],
   }}));
+  await page.route('**/v1/topic-rounds', route => route.fulfill({json:{rounds:[{
+    reportId:'chosen',chosenOptionId:'article',projectId:'wechat',factKey:'wechat-topics-2026-12-09',
+    state:'answered',evidenceRefs:[],decision:{options:[{id:'article',label:'演示选题'}]},
+  }]}}));
   await page.route('**/v1/operations/drafts/owner-only/lifecycle',route=>route.fulfill({json:{
     draft:{directiveId:'owner-only',detail:'老板已确认的稿件',state:'written',status:'done',publicationConfirmedAt:1000,canConfirmPublication:false},
     job:null,review:null,publication:{phase:'public_published',publicArticle:null},
@@ -82,6 +88,12 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
   assert.match(await waiting.innerText(),/下次核对/);
   assert.equal(await waiting.getByRole('link',{name:'PRE-00123'}).getAttribute('href'),'#/tickets/PRE-00123');
   const list=page.locator('#published');
+  const tiles=page.locator('#ops-drafts');
+  assert.match(await tiles.locator('a[href="#/article/upload-only"]').innerText(),/在草稿箱，等你群发/);
+  for (const [phase,label] of active) {
+    const tile=tiles.locator('a[href="#/article/'+phase+'"]');
+    assert.ok((await tile.innerText()).includes(label),phase+' should not imply a public post');
+  }
   await list.getByRole('link',{name:'老板已确认的稿件'}).waitFor();
   assert.equal(await list.getByRole('link',{name:'老板已确认的稿件'}).getAttribute('href'),'#/article/owner-only');
   assert.match(await list.innerText(),/待关联文章 ID/);
@@ -93,9 +105,16 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
   await page.locator('#article-title').getByText('老板已确认的稿件',{exact:true}).waitFor();
   await page.locator('#article-pipeline li.done').last().waitFor();
   assert.equal(await page.locator('#article-pipeline li.current').count(),0,'an older confirmed article never looks active');
-  assert.equal(await page.locator('#article-pipeline li.done').count(),7);
+  assert.deepEqual(await page.locator('#article-pipeline li.done span').allTextContents(),
+    ['选题','写稿','审稿（可选）','你确认','草稿箱','发表'],'all named stages are complete');
   assert.equal(await page.locator('#article-chips button').count(),0,'history cannot offer upload again');
   await page.locator('#article-back').click();
+  await page.evaluate(() => { location.hash='#/topics/chosen'; });
+  const selected = page.locator('.topic-draft').filter({hasText:'仅上传草稿箱'});
+  await selected.waitFor();
+  assert.equal(await page.locator('#topic-days .topic-day small').first().textContent(),'在草稿箱，等你群发');
+  assert.match(await selected.innerText(),/在草稿箱，等你群发/);
+  await page.locator('a[href="#/ops"]').first().click();
   await page.locator('a[href="#/ops/bilibili"]').click();
   await list.getByText('暂无已发布内容的数据。',{exact:true}).waitFor();
   assert.equal(await list.getByRole('link',{name:'老板已确认的稿件'}).count(),0);

@@ -124,11 +124,28 @@
         </aside>
       </div>
       <div class="route" id="board" hidden>
+        <div class="board-toolbar">
+          <nav id="board-priorities" aria-label="快速筛选">
+            <button type="button" data-filter="">全部状态</button>
+            <button type="button" data-filter="in_review">待确认 <span></span></button>
+            <button type="button" data-filter="blocked">受阻 <span></span></button>
+          </nav>
+          <span id="board-updated" class="muted"></span>
+          <button id="board-refresh" class="icon-button" type="button" aria-label="刷新工单" title="刷新工单">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11a9 9 0 1 0-2.6 7.4M21 4v7h-7"/></svg>
+          </button>
+          <a id="board-history-link" class="board-history-link" href="#/tickets/history">查看历史 →</a>
+        </div>
         <div class="board-filters">
+          <label class="sr-only" for="board-query">搜索看板</label>
+          <input id="board-query" type="search" maxlength="128" autocomplete="off" placeholder="工单号或标题">
           <label class="sr-only" for="board-project">项目</label>
           <select id="board-project"></select>
           <nav id="board-departments" class="board-departments" aria-label="部门"></nav>
-          <a id="board-history-link" class="board-history-link" href="#/tickets/history">查看历史 →</a>
+        </div>
+        <p id="board-warning" role="status" hidden></p>
+        <div id="board-empty" hidden><span id="board-empty-text" role="status"></span>
+          <button type="button" class="secondary small" id="board-clear">清除筛选</button>
         </div>
         <div id="ticket-board" class="ticket-board"></div>
       </div>

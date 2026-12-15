@@ -7,7 +7,10 @@ const channels = {
 };
 const departments = { secretary: '秘书', engineering: '研发部', operations: '内容创作部', lab: '实验室', business: '运营部' };
 // The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
-const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
+function newBoard() {
+  return { at: 0, updated: 0, cards: null, loading: false, error: false, project: '', department: '', status: '' };
+}
+let boardState = newBoard();
 let ticketHistoryState;
 const memberRoles = { secretary: ['秘书', 'secretary'], product: ['产品负责人', 'secretary'], business_lead: ['商业负责人', 'secretary'],
   product_operator: ['产品运营', 'business'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
@@ -1821,7 +1824,7 @@ function topicStatus(report) {
   const cancellation = articleCancellation(facts);
   if (cancellation) return [cancellation, 'answered'];
   const progress = articleProgress(facts);
-  return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= articleSteps.length ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
+  return [articleProgressLabel(progress, true), progress.stuck ? 'stuck' : 'answered'];
 }
 // The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
 function topicLeftOut(summary) {
@@ -1901,7 +1904,7 @@ function renderTopics(reportId) {
       strip.href = '#/article/' + encodeURIComponent(draft.directiveId);
       const bar = node('span', undefined, 'draft-steps');
       articleSteps.forEach((step, at) => bar.append(node('i', '', at < progress.at ? 'done' : at === progress.at ? 'current' : '')));
-      const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= articleSteps.length ? '已发表' : articleSteps[progress.at] + '中';
+      const where = articleProgressLabel(progress);
       const top = node('span', undefined, 'topic-draft-top');
       top.append(node('strong', facts.title), node('span', '看稿 →'));
       strip.append(top);
@@ -1936,6 +1939,16 @@ byId('topic-day-pick').onchange = event => {
 
 // ---- 看稿：one article on its own page, read as text or as the WeChat layout, with the review and a line to the secretary.
 const articleSteps = ['选题', '写稿', '审稿（可选）', '你确认', '草稿箱', '发表'];
+// The active stage names the next step, not necessarily a running action.
+function articleProgressLabel({ at, stuck, label }, compact = false) {
+  if (stuck) return '卡在' + articleSteps[at] + (compact ? '' : '：' + stuck);
+  if (at >= articleSteps.length) return '已发表';
+  if (label) return label;
+  if (at === 4) return '上传状态待核对';
+  if (at === 3) return '等你确认';
+  if (at === 2) return '审稿中';
+  return articleSteps[at] + '中';
+}
 const reviewCriteria = { factual_support: '事实有据', scope: '不越出选题', uncertainty: '不确定处写明', readability: '好读', editorial_style: '空话与重复' };
 const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
 const articleCache = new Map();
@@ -1977,9 +1990,12 @@ function articleFacts(draftId) {
 
 // Where the article is in 选题 → 发表; a stuck step says why.
 function articleProgress({ draft, job, review, publication }) {
-  if (draft?.publicationConfirmedAt || publication?.phase === 'public_published') return { at: 6, stuck: '' };
+  if (draft?.publicationConfirmedAt || publication?.phase === 'public_published') return { at: articleSteps.length, stuck: '' };
   if (publication && !(job?.stage === 'write' && job.state !== 'complete')) {
-    const at = { waiting_review: 2, awaiting_upload_approval: 3, uploading_draft: 4, draft_uploaded: 5 }[publication.phase] ?? 4;
+    if (publication.phase === 'draft_uploaded') return { at: 5, stuck: '', label: '在草稿箱，等你群发' };
+    if (publication.phase === 'revising') return { at: 1, stuck: '', label: '改稿中' };
+    if (publication.phase === 'uploading_draft') return { at: 4, stuck: '', label: '上传草稿中' };
+    const at = { waiting_review: 2, awaiting_upload_approval: 3 }[publication.phase] ?? 4;
     if (publication.phase === 'upload_outcome_unknown') return { at, stuck: '上传结果待核对' };
     return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
   }
@@ -2057,11 +2073,20 @@ function activeArticleLifecycle(draftId) {
 }
 
 const articlePrefix = title => '关于稿件《' + title + '》：';
-function confirmArticlePublication(draftId, title) {
-  approve('确认《' + title + '》已在公众号公开发表，并将工单移到 Done？', async () => {
+function confirmArticlePublication(draftId, title, sourceCard) {
+  approve('确认《' + title + '》已经在公众号公开发表？这里只记录结果并收尾，不会发布文章。', async () => {
     const session = generation;
+    if (sourceCard) {
+      // The card may have moved or lost eligibility while the confirmation dialog was open.
+      const state = boardState;
+      await loadBoard(true);
+      const current = state.cards?.find(card => card.key === sourceCard.key);
+      if (state !== boardState || state.loading || state.error || !current?.canConfirmPublication
+        || current.status !== 'in_review' || current.recordId !== draftId || current.title !== title
+        || current.updatedAt !== sourceCard.updatedAt) throw new Error('无法核实原工单状态，请刷新后重新确认。');
+    }
     await post('/v1/operations/confirm-publication', { draftId });
-    if (session === generation) boardState.at = 0;
+    if (session === generation) invalidateBoard();
   });
 }
 
@@ -2101,7 +2126,7 @@ function reconcileArticleUpload(draftId, title, pending) {
       if (session !== generation) return;
       dialog.close();
       articleLifecycleRevision++;
-      boardState.at = 0;
+      invalidateBoard();
       render();
     } catch (failure) {
       const messages = { upload_attempt_not_awaiting_reconciliation:'状态已更新，请关闭并重新打开稿件。',
@@ -2142,7 +2167,7 @@ async function retryArticleWriting(draftId, expectedStoppedWriteUpdatedAt) {
   } finally {
     if (session === generation) {
       articleLifecycleRevision++;
-      boardState.at = 0;
+      invalidateBoard();
       render();
       await refresh();
     }
@@ -2221,8 +2246,9 @@ async function trashArticleTicket(ticketKey, draftId) {
     '？工单会移出工作台，本地产物移入恢复区。不删除任何平台上的草稿或文章。',
     async () => {
       const result = await post(path, { confirmation: preview.confirmation });
+      if (session !== generation) return;
       if (result.status !== 'archived') throw new Error('未确认稿单已移入恢复区。');
-      boardState.at = 0;
+      invalidateBoard();
       location.hash = '#/ops';
       return result;
     });
@@ -4435,34 +4461,45 @@ function renderTicket(key) {
   pollSecretary();
 }
 
-// The 工单 board: every department's tickets in Multica's columns, newest first in each. Done and Cancelled share
-// the last column and only the recent ones are sent.
-const boardColumns = [['backlog', 'Backlog'], ['todo', 'Todo'], ['in_progress', 'In Progress'], ['in_review', 'In Review'],
-  ['blocked', 'Blocked'], ['done', 'Done']];
+// Show the same two queues as the sidebar badge first, without reclassifying department records.
+const boardColumns = [['in_review', '待确认'], ['blocked', '受阻'], ['in_progress', '进行中'],
+  ['todo', '待办'], ['backlog', '暂存'], ['done', '已收尾']];
 const boardRefreshMs = 10_000;
-function loadBoard() {
-  if (boardState.loading || Date.now() - boardState.at < boardRefreshMs) return;
-  boardState.loading = true;
-  const session = generation;
-  request('/v1/tickets')
-    .then(result => { boardState.cards = result.cards ?? []; })
-    .catch(() => { boardState.cards ??= []; })
-    .finally(() => {
-      boardState.loading = false; boardState.at = Date.now();
-      if (session !== generation) return;
-      if (selectRoute().page === 'board') render(); else boardBadge();
-    });
+function invalidateBoard() {
+  // A read started before this mutation cannot overwrite its result or postpone the next read.
+  boardState = { ...newBoard(), project: boardState.project, department: boardState.department, status: boardState.status };
 }
-// The sidebar badge: tickets waiting for him (In Review or Blocked), kept current on every page.
+async function loadBoard(force = false) {
+  const state = boardState;
+  if (state.loading || (!force && Date.now() - state.at < boardRefreshMs)) return;
+  state.loading = true;
+  try {
+    const { cards } = await request('/v1/tickets');
+    if (!Array.isArray(cards)) throw new Error('Missing ticket list');
+    state.cards = cards;
+    state.updated = Date.now();
+    state.error = false;
+  } catch {
+    state.error = true;
+  } finally {
+    state.loading = false;
+    state.at = Date.now();
+    if (state === boardState) {
+      boardBadge();
+      if (selectRoute().page === 'board') renderBoard();
+    }
+  }
+}
 function boardBadge() {
-  count('board', boardState.cards ? boardState.cards.filter(card => card.status === 'in_review' || card.status === 'blocked').length || null : null);
+  const { cards, error } = boardState;
+  count('board', error ? null : cards?.filter(card => statusTier(card) === 'needs').length || null);
 }
 function boardHref(card) {
   if (card.recordKind === 'draft') return '#/article/' + encodeURIComponent(card.recordId);
   if (card.recordKind === 'exploration') return card.ideaId ? '#/lab/' + encodeURIComponent(card.ideaId) : '#/lab';
   return '#/tickets/' + card.key;
 }
-function boardCard(card, projectTitle = projectName(card.projectId)) {
+function boardCard(card, projectTitle = projectName(card.projectId), allowConfirmation = false) {
   const item = node('a', undefined, 'board-card ' + statusTier(card));
   item.href = boardHref(card);
   const head = node('p', undefined, 'board-card-head');
@@ -4478,39 +4515,83 @@ function boardCard(card, projectTitle = projectName(card.projectId)) {
   add(new Date(card.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }));
   item.append(facts);
   if (card.pullRequests?.length) item.append(node('p', card.pullRequests.map(pull => '#' + pull.number + ' ' + (pullStates[pull.state] ?? pull.state)).join('、'), 'board-card-pulls'));
-  if (!card.canConfirmPublication) return item;
+  if (!allowConfirmation || !card.canConfirmPublication || card.recordKind !== 'draft' || card.status !== 'in_review') return item;
   const group = node('div', undefined, 'board-card-with-action');
-  const confirm = button('确认已发表', () => confirmArticlePublication(card.recordId, card.title), 'secondary small');
+  const confirm = button('确认已发表', () => confirmArticlePublication(card.recordId, card.title, card), 'secondary small');
   confirm.setAttribute('aria-label', '确认 ' + card.key + ' 已发表');
   group.append(item, confirm);
   return group;
 }
+const boardQuery = byId('board-query'), boardProject = byId('board-project');
+const boardPriorities = byId('board-priorities').querySelectorAll('button');
+for (const chip of boardPriorities) chip.onclick = () => { boardState.status = chip.dataset.filter; renderBoard(); };
+for (const id of ['', 'engineering', 'operations', 'lab']) {
+  const chip = button(departments[id] || '全部', () => { boardState.department = id; renderBoard(); }, 'secondary small chip');
+  chip.dataset.filter = id;
+  byId('board-departments').append(chip);
+}
+boardQuery.oninput = () => renderBoard();
+boardProject.onchange = () => { boardState.project = boardProject.value; renderBoard(); };
+byId('board-refresh').onclick = () => { boardState.at = 0; renderBoard(); };
+byId('board-clear').onclick = () => {
+  boardQuery.value = boardState.project = boardState.department = boardState.status = '';
+  renderBoard();
+  boardQuery.focus();
+};
+
 function renderBoard() {
-  loadBoard();
-  const cards = boardState.cards;
-  const select = byId('board-project');
-  const projectIds = [...new Set([...projects().map(project => project.id), ...(cards ?? []).map(card => card.projectId)])];
-  if (boardState.project && !projectIds.includes(boardState.project)) boardState.project = '';
-  select.replaceChildren(new Option('全部项目', ''), ...projectIds.map(id => new Option(projectName(id), id)));
-  select.value = boardState.project;
-  select.onchange = () => { boardState.project = select.value; render(); };
-  byId('board-departments').replaceChildren(...[['', '全部'], ['engineering', '研发部'], ['operations', '内容创作部'], ['lab', '实验室']].map(([id, label]) => {
-    const chip = button(label, () => { boardState.department = id; render(); }, 'secondary small chip' + (boardState.department === id ? ' active' : ''));
-    chip.setAttribute('aria-pressed', String(boardState.department === id));
-    return chip;
-  }));
+  void loadBoard();
+  const { cards, project, department, status, updated, loading, error } = boardState;
+  const choices = new Map(projects().map(item => [item.id, item.title]));
+  for (const card of cards ?? []) if (!choices.has(card.projectId)) choices.set(card.projectId, card.projectId);
+  if (project && !choices.has(project)) choices.set(project, project);
+  const optionsKey = JSON.stringify([...choices]);
+  if (boardProject.optionsKey !== optionsKey) {
+    boardProject.optionsKey = optionsKey;
+    boardProject.replaceChildren(new Option('全部项目', ''), ...[...choices].map(([id, title]) => new Option(title, id)));
+  }
+  boardProject.value = project;
+  for (const chip of byId('board-departments').children) chip.setAttribute('aria-pressed', String(chip.dataset.filter === department));
+  const q = boardQuery.value.trim().toLowerCase();
+  const matching = (cards ?? []).filter(card => (!project || card.projectId === project)
+    && (!department || card.department === department)
+    && (!q || card.key.toLowerCase().includes(q) || card.title.toLowerCase().includes(q)));
+  for (const chip of boardPriorities) {
+    const filter = chip.dataset.filter;
+    chip.setAttribute('aria-pressed', String(status === filter));
+    if (filter) setStatusText(chip.querySelector('span'), cards ? String(matching.filter(card => card.status === filter).length) : '—');
+  }
   const board = byId('ticket-board');
-  if (!cards) { board.replaceChildren(node('p', '正在读取工单…', 'muted')); return; }
-  const shown = cards.filter(card => (!boardState.project || card.projectId === boardState.project)
-    && (!boardState.department || card.department === boardState.department));
-  board.replaceChildren(...boardColumns.map(([status, label]) => {
-    const column = node('section', undefined, 'board-column ' + status);
-    const donePreview = status === 'done';
-    const inColumn = shown.filter(card => donePreview ? closedTicket(card) : card.status === status);
-    const head = node('h2');
-    head.append(label, node('span', (donePreview ? '全局近期预览 · ' : '') + inColumn.length, 'board-column-count'));
-    const empty = donePreview ? '全局近期预览中没有匹配项，可在「查看历史」查询全部记录。' : '—';
-    column.append(head, ...(inColumn.length ? inColumn.map(card => boardCard(card)) : [node('p', empty, 'board-empty')]));
+  const time = updated ? new Date(updated).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+  byId('board-refresh').disabled = loading;
+  setStatusText(byId('board-updated'), loading ? '刷新中…' : error ? '' : time + ' 更新');
+  const warning = byId('board-warning');
+  warning.hidden = !error;
+  setStatusText(warning, !error ? '' : cards ? '刷新失败。显示的是 ' + date(updated) + ' 的记录，请刷新后再确认。'
+    : '未能读取工单，请刷新重试。');
+  const shown = status ? matching.filter(card => card.status === status) : matching;
+  const filtered = Boolean(project || department || status || q);
+  byId('board-empty').hidden = !cards || shown.length > 0;
+  byId('board-clear').hidden = !filtered;
+  setStatusText(byId('board-empty-text'), filtered ? '看板里没有匹配的工单。' : '暂无工单。');
+  board.classList.toggle('focused', Boolean(status));
+  // Polling should not replace the focused link or erase the owner's search.
+  const contentKey = JSON.stringify([Boolean(cards), error, status, shown.map(card => [card, choices.get(card.projectId), teamMember(card.leadEmployeeId)?.name])]);
+  if (board.contentKey === contentKey) return;
+  board.contentKey = contentKey;
+  if (!cards) { board.replaceChildren(); return; }
+  const columns = boardColumns.filter(([id]) => !status || id === status);
+  board.replaceChildren(...columns.map(([id, label]) => {
+    const column = node('section', undefined, 'board-column ' + id);
+    const donePreview = id === 'done';
+    const inColumn = shown.filter(card => donePreview ? closedTicket(card) : card.status === id);
+    const head = node('h2', label);
+    head.append(node('span', (donePreview ? '全局近期预览 · ' : '') + inColumn.length, 'board-column-count'));
+    column.append(head, ...inColumn.map(card => boardCard(card, choices.get(card.projectId), !error)));
+    if (!inColumn.length) {
+      if (donePreview) column.append(node('p', '全局近期预览中没有匹配项，可在「查看历史」查询全部记录。', 'board-empty'));
+      else column.hidden = true;
+    }
     return column;
   }));
 }
@@ -4523,6 +4604,7 @@ function newTicketHistory(projectId = '', department = '') {
 byId('board-history-link').onclick = event => {
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   ticketHistoryState = newTicketHistory(boardState.project, boardState.department);
+  ticketHistoryState.filters.q = boardQuery.value.trim();
 };
 
 async function loadTicketHistory(state, page) {
@@ -4937,7 +5019,7 @@ function renderOperations(channel) {
     const chip = statusChip(item);
     if (chip) card.append(chip);
     card.append(node('strong', facts.title), bar,
-      node('small', (progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : articleSteps[Math.min(progress.at, articleSteps.length - 1)] + (progress.at >= articleSteps.length ? ' · 已完成' : ''))
+      node('small', articleProgressLabel(progress)
         + ' · ' + (draftStates[item.state] ?? item.state) + ' · ' + date(item.finishedAt ?? item.startedAt)));
     return card;
   }), '还没有稿件。');
@@ -6356,6 +6438,15 @@ byId('approval').addEventListener('close', async event => {
 
 byId('disconnect').onclick = () => {
   generation++;
+  boardState = newBoard();
+  ticketHistoryState = undefined;
+  boardQuery.value = '';
+  delete boardProject.optionsKey;
+  delete byId('ticket-board').contentKey;
+  delete byId('history-cards').contentKey;
+  for (const key of ['historyState', 'projectState', 'historyProjects']) delete byId('ticket-history-filters')[key];
+  for (const id of ['board-project', 'ticket-board', 'board-updated', 'board-warning', 'history-cards', 'history-project']) byId(id).replaceChildren();
+  boardBadge();
   timelineRequest = undefined;
   byId('preview-project-link').removeAttribute('href');
   byId('preview-project-link').textContent = '';
