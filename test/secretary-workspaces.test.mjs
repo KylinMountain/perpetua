@@ -990,3 +990,135 @@ test('a resumed secretary includes only an eligible recent tail for the same ver
   assert.match(calls[2].prompt,/RELEVANT-SCOPED-TAIL/);
   assert.doesNotMatch(calls[2].prompt,/UNRELATED-SCOPED-TAIL/);
 });
+
+const limitCheckpoint={afterSeq:100,promptDigest:'b'.repeat(64)};
+async function resumedDsh(t) {
+  const c=await setup(t);
+  c.setAgent({kind:'dsh',bin:'fixture'});
+  c.secretary.say('Previous context.','known');
+  assert.equal(await c.secretary.answerNext(),true);
+  c.setObserve(async()=>({state:'idle',turnLimit:'before_work'}));
+  return c;
+}
+
+for (const restart of [false,true]) test('turn limit: one fresh secretary answer'+(restart?' after lost Desktop connection':''),async t=>{
+  const c=await resumedDsh(t);
+  let {secretary}=c;
+  const abort=new AbortController();
+  c.setResponder(async(input,call)=>{
+    if (call.sessionId) {
+      input.turn.onDshTurn(limitCheckpoint);
+      if (restart) throw new Error('desktop connection lost');
+      return;
+    }
+    assert.equal(input.turn.requireSelectedDshModel,true);
+    abort.abort(); // Crash after the successor answers, before publication to the message.
+    return {text:'Recovered answer.',sessionId:call.nativeSessionId};
+  });
+  secretary.say('My one request.','limit');
+  if (restart) {
+    assert.equal(await secretary.answerNext(),false);
+    secretary=c.restart();
+  }
+  assert.equal(await secretary.answerNext(abort.signal),false);
+  const op='secretary-message:limit',old=c.registry.sessionForOperation(op);
+  assert.equal(old.state,'unavailable');
+  assert.equal(old.uses.find(u=>u.operationId===op).receipt.reason,'dsh_turn_limit');
+  assert.deepEqual(c.calls.map(call=>call.sessionId),[null,old.nativeSessionId,null]);
+  assert.match(c.calls[2].prompt,/Previous context/);
+  const successor=c.registry.sessions().find(s=>s.predecessorSessionRef===old.sessionRef);
+  assert.equal(successor.uses.length,1);
+  secretary=c.restart();
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(1,'limit')[0].reply,'Recovered answer.');
+  assert.equal(c.calls.length,3);
+  assert.equal(c.quotaChecks.length,3);
+});
+
+test('turn limit: unknown successor is reconciled, never dispatched again',async t=>{
+  const c=await resumedDsh(t);
+  c.setResponder(async(input,call)=>{
+    input.turn.onDshTurn(limitCheckpoint);
+    if (!call.sessionId) throw new Error('lost successor');
+  });
+  c.secretary.say('Once only.','once');
+  assert.equal(await c.secretary.answerNext(),false);
+  assert.equal(c.calls.length,3);
+  c.setObserve(async()=>undefined);
+  assert.equal(await c.restart().answerNext(),false);
+  c.setObserve(async()=>({state:'idle',turnLimit:'before_work'}));
+  assert.equal(await c.restart().answerNext(),true);
+  assert.equal(c.calls.length,3);
+  assert.equal(c.secretary.messages(1,'once')[0].state,'failed');
+  assert.equal(c.registry.sessions().filter(s=>s.state==='unavailable').length,2);
+});
+
+for(const mode of ['uncertain','already acted','already acted uncertain','already acted disconnected','no evidence','raw error','different backend']) test('turn limit: no blind replay for '+mode,async t=>{
+  const c=await resumedDsh(t);
+  c.setResponder(async input=>{
+    input.turn.onDshTurn(limitCheckpoint);
+    if (mode.startsWith('already acted')) await promisify(execFile)(join(input.workspace,'perpetua'),['pause','alpha'],{cwd:input.workspace,timeout:10_000});
+    if (mode==='different backend' || mode==='already acted disconnected') throw new Error('disconnected');
+    if (mode==='raw error') throw Object.assign(new Error('dsh_turn_limit'),{processExited:true});
+  });
+  if (mode.endsWith('uncertain')) c.setObserve(async()=>({state:'idle',turnLimit:'uncertain'}));
+  if (mode==='no evidence') c.setObserve(async()=>undefined);
+  c.secretary.say('Pause alpha.','blocked');
+  await c.secretary.answerNext();
+  if (mode==='different backend') c.setAgent({kind:'codex',bin:'fixture'});
+  await c.restart().answerNext();
+  assert.equal(c.calls.length,2);
+  if (mode.startsWith('already acted')) {
+    assert.equal(c.governance.status('owner').find(p=>p.id==='alpha').state,'paused');
+    const message=c.secretary.messages(1,'blocked')[0];
+    assert.equal(message.state,'answered');
+    assert.deepEqual(message.actions.map(a=>[a.type,a.status]),[['pause','done']]);
+    assert.match(message.reply,/暂停.*其他.*未确认/);
+    assert.equal(c.storage.db.prepare("SELECT count(*) AS n FROM project_directives WHERE kind='pause'").get().n,1);
+  }
+  if (mode==='uncertain') assert.match(c.secretary.messages(1,'blocked')[0].reply,/轮数上限/);
+});
+
+test('NO_ADAPTER after restart keeps the exact reason and retires in the same receipt',async t=>{
+  const c=await resumedDsh(t);
+  c.setResponder(async input=>{input.turn.onDshTurn(limitCheckpoint);throw new Error('disconnected');});
+  c.secretary.say('Once.','adapter');
+  assert.equal(await c.secretary.answerNext(),false);
+  c.setObserve(async()=>({state:'idle',adapterUnavailable:true}));
+  assert.equal(await c.restart().answerNext(),true);
+  const op='secretary-message:adapter',old=c.registry.sessionForOperation(op);
+  assert.equal(old.state,'unavailable');
+  assert.equal(old.uses.find(u=>u.operationId===op).receipt.reason,'no_adapter');
+  assert.equal(c.calls.length,2);
+});
+
+
+test('turn limit: a successor action survives a disconnect and restart without another invocation',async t=>{
+  const c=await resumedDsh(t);
+  c.setResponder(async(input,call)=>{
+    input.turn.onDshTurn(limitCheckpoint);
+    if (call.sessionId) return;
+    await promisify(execFile)(join(input.workspace,'perpetua'),['pause','alpha'],{cwd:input.workspace,timeout:10_000});
+    throw new Error('lost response after pause');
+  });
+  c.secretary.say('Pause alpha then check the rest.','partial');
+  assert.equal(await c.secretary.answerNext(),false);
+  c.setObserve(async()=>({state:'idle',turnLimit:'uncertain'}));
+  const resumed=c.restart();
+  assert.equal(await resumed.answerNext(),true);
+  const message=resumed.messages(1,'partial')[0];
+  assert.equal(message.state,'answered');
+  assert.deepEqual(message.actions.map(a=>[a.type,a.status]),[['pause','done']]);
+  assert.match(message.reply,/暂停.*其他.*未确认/);
+  assert.equal(c.calls.length,3);
+});
+
+test('turn limit: changing the configured runtime during renewal admission blocks the next launch',async t=>{
+  const c=await resumedDsh(t);
+  c.setResponder(async input=>{input.turn.onDshTurn(limitCheckpoint);});
+  c.setQuotaHook(async()=>{if(c.quotaChecks.length===3) c.setAgent({kind:'codex',bin:'fixture'});});
+  c.secretary.say('Continue.','changed');
+  assert.equal(await c.secretary.answerNext(),true);
+  assert.equal(c.calls.length,2);
+  assert.equal(c.registry.sessions().some(s=>s.state==='prepared'),false);
+});

@@ -22,6 +22,8 @@ export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDeskt
   projectDirectory?:string;
   /** Bind a non-persistent read-only answer to the selected Desktop model/provider snapshot. */
   dshReplyProfileDigest?:string;
+  /** An automatic continuation must not use headless's built-in paid default. */
+  requireSelectedDshModel?:true;
   nativeDshWorktree?: { base:string; expectedPath?:string; desktop?:DshDesktop; record(worktree:DshWorktree):Promise<void> };
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void;
   onDshTurn?(checkpoint:DshTurnCheckpoint):void; onDshAccepted?(checkpoint:DshTurnCheckpoint):void };
@@ -280,7 +282,8 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     if (agent.kind==='dsh') {
       scratch=await mkdtemp(join(tmpdir(),'perpetua-session-'));
       const patch=join(scratch,'dsh-credentials.patch.yml');
-      const profile=mode==='secretary-readonly'||mode==='review-dsh' ? dshReadOnlyReplyPatch() : dshPatch();
+      const profile=mode==='secretary-readonly'||mode==='review-dsh'||turn?.requireSelectedDshModel
+        ? dshReadOnlyReplyPatch() : dshPatch();
       if (profile === undefined || ((mode==='secretary-readonly'||mode==='review-dsh') && turn?.dshReplyProfileDigest &&
         turn.dshReplyProfileDigest!==createHash('sha256').update(profile).digest('hex'))) throw markProcessExited(new Error('DSH 当前桌面模型或账户无法原样用于本轮；没有调用别的模型'));
       await writeFile(patch,profile+(mode==='secretary-readonly' ? secretaryReadOnlyDshPatch : ''),{mode:0o600});

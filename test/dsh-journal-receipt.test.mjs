@@ -227,3 +227,47 @@ test('only the matching terminal NO_ADAPTER retires the old model context',async
   await f.write([start(),user(),end(12,3,{kind:'error',error:{code:'NO_ADAPTER'}})]);
   assert.deepEqual(await f.read(),{state:'idle',adapterUnavailable:true});
 });
+
+test('a turn limit authorizes a successor only after an exact, zero-use first-step refusal',async t=>{
+  const f=await fixture(t);
+  const event=(type,step=1)=>({type,data:{turn:3,step}});
+  const error={message:'sun API error (400): {"code":"session_turn_limit_exceeded","message":"100 turns"}'};
+  const reason={kind:'error',error};
+  const attempt=event('assistant/attempt');
+  attempt.data.stream=[{chunk:{type:'usage',usage:{totalTokens:0}}},{chunk:{type:'finish',reason:{kind:'error'}}}];
+  const first=event('step/start'),last=event('step/end');
+  const read=async(events,terminal=reason)=>{
+    await f.write([start(),...events.map((item,i)=>({...item,seq:11+i})),end(11+events.length,3,terminal)]);
+    return f.read();
+  };
+  const exact=[first,user(),note(),attempt,last];
+  assert.deepEqual(await read(exact),{state:'idle',turnLimit:'before_work'});
+  assert.deepEqual(await read(exact,{kind:'error',error:{code:'session_turn_limit_exceeded'}}),
+    {state:'idle',turnLimit:'before_work'});
+  for(const events of [
+    [first,user(),attempt,attempt,last], [first,user(),event('tool/start'),attempt,last],
+    [first,user(),reply(),attempt,last], [first,attempt,user(),last],
+    [first,user(),attempt,event('step/end',2)], [first,user(),attempt], [first,user(),event('unknown'),attempt,last],
+    [first,user(),attempt,{type:'step/end',data:{turn:4,step:1}}],
+  ]) assert.notEqual((await read(events))?.turnLimit,'before_work');
+  assert.equal(await read([...exact,user(16,'another input')]),undefined);
+  assert.equal(await read([first,user(11,'not our prompt'),attempt,last]),undefined);
+  for(const terminal of [
+    {kind:'error',error:{message:'100 turns: session_turn_limit_exceeded'}},
+    {kind:'error',error:{message:'sun API error (400): not JSON'}},
+    {kind:'error',error:{message:'sun API error (400): {"message":"session_turn_limit_exceeded"}'}},
+    {kind:'cancelled',error}, {kind:'completed',error},
+  ]) assert.equal((await read(exact,terminal))?.turnLimit,undefined);
+  for(const usage of [{totalTokens:1},{totalTokens:0,outputTokens:1},{},undefined]) {
+    attempt.data.stream[0].chunk.usage=usage;
+    assert.equal((await read(exact))?.turnLimit,'uncertain');
+  }
+  attempt.data.stream[0].chunk.usage={totalTokens:0};
+  attempt.data.stream[1].chunk.reason=reason;
+  assert.equal((await read(exact))?.turnLimit,'before_work');
+  for (const finish of [{kind:'completed'}, {kind:'error',error:{code:'RATE_LIMIT'}},
+    {kind:'error',error:{message:'unrelated'}},{kind:'error',failure:{code:'NO_ADAPTER'}}]) {
+    attempt.data.stream[1].chunk.reason=finish;
+    assert.equal((await read(exact))?.turnLimit,'uncertain');
+  }
+});

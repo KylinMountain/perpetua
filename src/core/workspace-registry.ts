@@ -1128,7 +1128,7 @@ export class WorkspaceRegistry {
   // A known rejection permanently disqualifies this context for automatic native resumption.
   // Keep the native ID and history to inspect, and mark it in the same transaction as the failed receipt.
   private retireRejectedDshContext(sessionRef:string,session:Row,receipt:SessionReceipt) {
-    if (session.backend!=='dsh' || receipt.outcome!=='failed' || !receipt.reason || !['image_unscreenable','no_adapter','dsh_preset_refused'].includes(receipt.reason)) return false;
+    if (session.backend!=='dsh' || receipt.outcome!=='failed' || !receipt.reason || !['image_unscreenable','no_adapter','dsh_preset_refused','dsh_turn_limit'].includes(receipt.reason)) return false;
     this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason=?,updated_at=? WHERE owner_id=? AND id=?")
       .run(receipt.reason,this.now(),this.ownerId,sessionRef);
     return true;
@@ -1189,14 +1189,17 @@ export class WorkspaceRegistry {
   }
 
   reconcileSession(sessionRef:string,input:{operationId:string;processStopped:true;evidence:string;
-    outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:DshTerminalFailure}) {
+    outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:DshTerminalFailure|'no_adapter'|'dsh_turn_limit'}) {
     return this.guard(()=>this.transaction(()=>{
       if (input.processStopped!==true || typeof input.evidence!=='string' || !input.evidence.trim() || input.evidence.length>8000)
         fail('process_stop_evidence_required');
       const use=this.use(input.operationId),session=this.sessionRow(sessionRef);
       if (!use || !session || use.session_ref!==sessionRef) fail('session_operation_mismatch');
       const outcome=input.outcome ?? 'failed';
-      if (input.failureCode && (!['image_unscreenable','rate_limited'].includes(input.failureCode) || session.backend!=='dsh' || outcome!=='failed'))
+      const secretaryFailure=(input.failureCode==='no_adapter' || input.failureCode==='dsh_turn_limit') &&
+        session.scope_kind==='owner' && session.task_ref==='secretary:'+session.employee_id && !!use.dsh_checkpoint;
+      if (input.failureCode && ((!secretaryFailure && !['image_unscreenable','rate_limited'].includes(input.failureCode))
+          || session.backend!=='dsh' || outcome!=='failed'))
         fail('invalid_session_outcome');
       const receipt:SessionReceipt={operationId:input.operationId,outcome,
         evidence:{processStopped:true,text:input.evidence},reason:input.failureCode ?? 'process_stop_reconciled',
