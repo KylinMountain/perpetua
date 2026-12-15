@@ -89,7 +89,8 @@ test('the publish script uploads images and the cover, then adds one draft with 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
-  const staging = await stagePublication(await draft(t, '<p>中文正文<img src="shots/a%20b.png"><img src="shots/c.png"></p>'), { title: '中文标题' });
+  const staging = await stagePublication(await draft(t, '<p>中文正文<img src="shots/a%20b.png"><img src="shots/c.png"></p>'),
+    { title: '中文标题', expectedAccountId: 'app-1' });
   t.after(() => rm(staging, { recursive: true, force: true }));
   const home = await mkdtemp(join(tmpdir(), 'perpetua-publish-home-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -120,8 +121,10 @@ test('the publish script uploads images and the cover, then adds one draft with 
 test('a rewritten article updates the draft it came from instead of adding a second one', async t => {
   const calls = [];
   let updateError = null;
-  let lookup = {news_item:[{title:'prior'}]};
-  let lostUpdateReceipt = false;
+  const original = { title: '原题', content: '<p>原文</p>' };
+  let lookup = { news_item: [original] };
+  let lostResponse = null;
+  let invalidMedia = null;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -129,9 +132,10 @@ test('a rewritten article updates the draft it came from instead of adding a sec
     const body = Buffer.concat(chunks);
     calls.push({ path, body });
     const update = path === '/draft/update' ? JSON.parse(body) : null;
-    if (update && lostUpdateReceipt) { request.socket.destroy(); return; }
+    if (path === lostResponse) { request.socket.destroy(); return; }
     const invalidUpdate = update && (Array.isArray(update.articles) || typeof update.articles?.title !== 'string');
-    const reply = invalidUpdate ? { errcode: 40032, errmsg: 'invalid articles' } : updateError && update ? updateError : {
+    const reply = path === invalidMedia ? { errcode: 40007 } :
+      invalidUpdate ? { errcode: 40032, errmsg: 'invalid articles' } : updateError && update ? updateError : {
       '/stable_token': { access_token: 'token-1', expires_in: 7200 },
       '/media/uploadimg': { url: 'https://mmbiz.qpic.cn/uploaded-' + calls.length + '.png' },
       '/material/add_material': { media_id: 'thumb-1', url: 'https://mmbiz.qpic.cn/thumb.png' },
@@ -165,6 +169,7 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   assert.deepEqual([body.media_id, body.index], ['draft-1', 0]);
   assert.equal(body.articles.title, '改过的标题');
 
+  lookup = { media_id: 'draft-1', news_item: [{ ...original, article_type: 'news' }] };
   updateError = { errcode: 40033, errmsg: 'invalid charset' };
   calls.length = 0;
   const rejected = await run();
@@ -181,12 +186,27 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/draft/get', '/media/uploadimg', '/material/add_material', '/draft/update']);
 
   calls.length = 0;
-  lostUpdateReceipt = true;
+  lostResponse = '/draft/update';
   const lost = await run();
   assert.equal(lost.code, 1);
   assert.equal(JSON.parse(lost.stdout).outcome, 'unknown');
   assert.equal(calls.at(-1).path, '/draft/update');
   assert.ok(!calls.some(call => call.path === '/draft/add'));
+
+  lostResponse = '/draft/get';
+  calls.length = 0;
+  assert.equal(JSON.parse((await run()).stdout).outcome, 'not_written');
+  assert.deepEqual(calls.map(c => c.path), ['/stable_token', '/draft/get']);
+  lostResponse = null;
+  updateError = null;
+  for (const path of ['/media/uploadimg', '/material/add_material']) {
+    invalidMedia = path;
+    calls.length = 0;
+    assert.equal(JSON.parse((await run()).stdout).outcome, 'not_written');
+    assert.equal(calls.at(-1).path, path, '40007 on a media upload cannot authorize a new draft');
+    assert.ok(!calls.some(call => ['/draft/add', '/draft/update'].includes(call.path)));
+  }
+  invalidMedia = null;
 
   lookup={errcode:40007,errmsg:'invalid media_id'};
   calls.length=0;
@@ -194,11 +214,36 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   assert.equal(JSON.parse(replacement.stdout).mediaId,'draft-2');
   assert.deepEqual(JSON.parse(calls[1].body),{media_id:'draft-1'});
   assert.deepEqual(calls.map(c=>c.path),['/stable_token','/draft/get','/media/uploadimg','/material/add_material','/draft/add']);
-  for(const uncertain of [{errcode:40001},{},{news_item:[]}]){
-    lookup=uncertain; calls.length=0;
-    assert.equal((await run()).code,1);
-    assert.deepEqual(calls.map(c=>c.path),['/stable_token','/draft/get']);
+  for (const uncertain of [
+    { news_item: [{ ...original, title: '人工置顶的另一篇' }, original] },
+    { news_item: [original, {}] }, { news_item: [null] }, { news_item: [{}] },
+    { news_item: [{ ...original, article_type: 'newspic' }] },
+    { news_item: [{ ...original, article_type: null }] },
+    { news_item: [{ ...original, title: ' ' }] }, { news_item: [{ ...original, content: 42 }] },
+    { media_id: 'other', news_item: [original] }, { appid: 'app-2', news_item: [original] },
+    { errcode: 40001 }, { errcode: '40007' }, { errcode: 40007, news_item: [original] },
+    { errcode: 40007, media_id: 'other' }, { errcode: false, news_item: [original] },
+    [], {}, { news_item: [] },
+  ]) {
+    lookup = uncertain;
+    calls.length = 0;
+    const refused = await run();
+    assert.equal(refused.code, 1, JSON.stringify(uncertain));
+    assert.equal(JSON.parse(refused.stdout).outcome, 'not_written');
+    assert.deepEqual(calls.map(c => c.path), ['/stable_token', '/draft/get'], 'refuse before uploading any images');
   }
+  lookup = { errcode: 40007 };
+  for (const target of [null, {}, { mediaId: 'draft-1' }, { mediaId: 'draft-1', accountId: '' },
+    { media_id: 'draft-1', accountId: 'app-1' },
+    ...[null, '', ' ', ' draft-1', 42].map(mediaId => ({ mediaId, accountId: 'app-1' }))]) {
+    await writeFile(join(staging, 'update.json'), JSON.stringify(target));
+    calls.length = 0;
+    const refused = await run();
+    assert.equal(refused.code, 1, JSON.stringify(target));
+    assert.equal(JSON.parse(refused.stdout).outcome, 'not_written');
+    assert.deepEqual(calls, [], 'invalid targets must not become first uploads or authorize a 40007 replacement');
+  }
+  await writeFile(join(staging, 'update.json'), JSON.stringify({ mediaId: 'draft-1', accountId: 'app-1' }));
   await writeFile(join(home, '.perpetua', 'wechat.env'), 'WECHAT_APP_ID=app-2\nWECHAT_APP_SECRET=fixture\n');
   calls.length = 0;
   const wrongAccount = await run();
