@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -159,4 +159,22 @@ test('a plain Markdown report is taken as written; a reply cut off in tool-call 
   const cutOff = report + '\n"].join("\\n");\nvoid report;\n<​/｜DSML｜ parameter>\n<​/｜DSML｜ invoke>';
   assert.equal(parseReviewReceipt(cutOff, frozen, 'review-x', article), undefined);
   assert.equal(parseReviewReceipt('无法完成：来源文件打不开。' + report, frozen, 'review-x', article), undefined);
+});
+
+test('a hard-linked omitted source is not advertised as a readable file; project aliases above drafts are allowed',async t=>{
+  const base=await mkdtemp(join(tmpdir(),'review-file-links-'));
+  t.after(()=>rm(base,{recursive:true,force:true}));
+  const root=join(base,'project','drafts','a');
+  await mkdir(join(root,'sources'),{recursive:true});
+  await symlink(join(base,'project'),join(base,'alias'));
+  await writeFile(join(root,'final.md'),'# Article');
+  for(let i=0;i<33;i++) await writeFile(join(root,'sources',i+'.md'),'source-'+i);
+  const freeze=()=>freezeContent(join(base,'alias','drafts','a'),'Article',{title:'Article',angle:'Topic',urls:[]});
+  const frozen=await freeze();
+  assert.equal(frozen.omittedSources.length,1);
+  const omitted=frozen.omittedSources[0].path;
+  await link(join(root,omitted),join(base,'other.md'));
+  assert.ok((await verifyFrozenContent(frozen)).some(p=>p.path===omitted));
+  await assert.rejects(contentReviewPrompt(frozen,'review-a'),{code:'not_a_file'});
+  await assert.rejects(freeze(),{code:'not_a_file'});
 });

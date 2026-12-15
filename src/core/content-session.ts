@@ -59,6 +59,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
   for (const path of expected?.keys() ?? []) {
     for (let parent = dirname(path); parent !== '.'; parent = dirname(parent)) parents.add(parent);
   }
+  if (!(await lstat(directory)).isDirectory()) throw new ContentSessionBlocked('draft_material_symlink');
   const root = await realpath(directory), manifest: Array<{ name: string; artifactRef: string; digest: string; bytes: number }> = [];
   const saved = new Map(registry.artifacts({ taskRef: scope.taskRef }).map(item => [item.operationId, item]));
   let bytes = 0;
@@ -73,7 +74,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
       if (entry.isDirectory()) { await walk(name, depth + 1); continue; }
       if (!entry.isFile()) throw new ContentSessionBlocked('draft_material_not_regular');
       const metadata = await lstat(path), canonical = await realpath(path);
-      if (metadata.isSymbolicLink() || !canonical.startsWith(root + sep)) throw new ContentSessionBlocked('draft_material_outside_workspace');
+      if (!metadata.isFile() || metadata.nlink !== 1 || canonical !== path || !canonical.startsWith(root + sep)) throw new ContentSessionBlocked('draft_material_outside_workspace');
       bytes += metadata.size;
       if (manifest.length >= 512 || bytes > 64 * 1024 * 1024) throw new ContentSessionBlocked('draft_material_size_limit');
       const content = await readFile(path), sourceDigest = createHash('sha256').update(content).digest('hex');
