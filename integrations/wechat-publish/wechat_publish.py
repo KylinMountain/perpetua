@@ -8,7 +8,8 @@ HTML references, then runs:  python3 wechat_publish.py <directory>
 Credentials never leave this host. They are read from the environment or from
 ~/.perpetua/wechat.env (WECHAT_APP_ID=..., WECHAT_APP_SECRET=...; keep it chmod 600).
 
-It only creates a draft, or updates the draft named in an optional update.json (the same media id, new content).
+An optional update.json binds the account and, for revisions, the previous draft ID.
+Only a single ordinary article can be replaced. An unrecognized ID on draft/get permits a new draft.
 Mass-sending stays a manual step in the WeChat admin page.
 Prints one JSON line: {"mediaId": ..., "accountId": ..., "images": n} on success; failures also identify whether the draft write outcome is known.
 Standard library only.
@@ -57,7 +58,7 @@ def credentials():
     return app_id, secret
 
 
-def call(path, body=None, files=None, limit=None):
+def call(path, body=None, files=None, limit=None, *, allowed_errors=()):
     url = urllib.parse.urljoin(API, path)
     if files:
         boundary = uuid.uuid4().hex
@@ -81,7 +82,9 @@ def call(path, body=None, files=None, limit=None):
             result = json.loads(data.decode('utf-8'))
     except urllib.error.URLError as error:
         raise PublishError('连不上公众号接口：%s' % error)
-    if result.get('errcode'):
+    if not isinstance(result, dict) or type(result.get('errcode', 0)) is not int:
+        raise PublishError('公众号接口 %s 返回格式异常。' % path.split('?')[0])
+    if result.get('errcode') and result['errcode'] not in allowed_errors:
         raise PublishError('公众号接口 %s 返回 %s：%s' % (path.split('?')[0], result.get('errcode'), result.get('errmsg')),
                            result.get('errcode'))
     return result
@@ -121,13 +124,41 @@ def read(directory, name):
         return handle.read()
 
 
-# The API rejects an unrecognized media ID with 40007. Other errors leave the draft alone.
-def update_target(directory):
+def update_target(directory, account_id):
     path = os.path.join(directory, 'update.json')
-    if not os.path.isfile(path):
-        return {}
+    if not os.path.lexists(path):
+        return None
     with open(path, encoding='utf-8') as handle:
-        return json.load(handle)
+        target = json.load(handle)
+    if not isinstance(target, dict) or target.get('accountId') != account_id:
+        raise PublishError('发布主机上的公众号与已有草稿不一致或未绑定，未上传。')
+    # First uploads have an account but no mediaId. An invalid ID is not a first upload.
+    if set(target) == {'accountId'}:
+        return None
+    media_id = target.get('mediaId')
+    if set(target) != {'accountId', 'mediaId'} or not isinstance(media_id, str) or not re.fullmatch(r'\S+', media_id):
+        raise PublishError('原草稿 ID 无效，未上传。')
+    return media_id
+
+
+def resolve_draft(access, account_id, media_id):
+    # Only a lookup of this ID can authorize a replacement. A 40007 on any write cannot.
+    existing = call('draft/get?access_token=' + access, {'media_id': media_id}, allowed_errors=(40007,))
+    if existing.get('media_id', media_id) != media_id or existing.get('appid', account_id) != account_id:
+        raise PublishError('公众号返回的草稿 ID 或账号不一致，未上传。')
+    if existing.get('errcode') == 40007:
+        if 'news_item' in existing:
+            raise PublishError('原草稿查询结果矛盾，未上传。')
+        return None
+    # A media ID identifies a whole draft, not an article within a manually edited group.
+    items = existing.get('news_item')
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        raise PublishError('未找到唯一一篇图文，请核对公众号草稿箱，未上传。')
+    item = items[0]
+    if item.get('article_type', 'news') != 'news' or not all(
+            isinstance(item.get(key), str) and item[key].strip() for key in ('title', 'content')):
+        raise PublishError('无法确认原草稿是普通图文，请核对公众号草稿箱，未上传。')
+    return media_id
 
 
 def write_draft(path, payload):
@@ -144,8 +175,6 @@ def write_draft(path, payload):
 def publish(directory):
     with open(os.path.join(directory, 'article.json'), encoding='utf-8') as handle:
         article = json.load(handle)
-    target = update_target(directory)
-    replace = target.get('mediaId')
     with open(os.path.join(directory, 'final.wx.html'), encoding='utf-8') as handle:
         html = handle.read()
     occurrences = [source for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I)
@@ -156,22 +185,11 @@ def publish(directory):
     if estimate >= CONTENT_LIMIT:
         raise PublishError('正文排版后约 %d 字符，超过公众号草稿 %d 字符的上限，需要精简正文或排版样式' % (estimate, CONTENT_LIMIT))
     account_id, secret = credentials()
-    if target.get('accountId') and target['accountId'] != account_id:
-        raise PublishError('发布主机上的公众号与已有草稿不一致，未上传。')
+    replace = update_target(directory, account_id)
     access = token(account_id, secret)
 
     if replace:
-        # Only this lookup isolates the original draft ID from the cover and body media.
-        try:
-            existing = call('draft/get?access_token=' + access, {'media_id': replace})
-        except PublishError as error:
-            if error.code != 40007:
-                raise
-            replace = None
-        else:
-            items = existing.get('news_item')
-            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-                raise PublishError('未能确认原草稿状态，未上传。')
+        replace = resolve_draft(access, account_id, replace)
 
     uploaded = {}
     for source in local:
