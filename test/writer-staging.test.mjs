@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -41,4 +41,31 @@ test('only an article folder under a protected macOS folder is staged', () => {
   assert.equal(needsWriterStaging('/Volumes/mdata/公众号/drafts/a', home, 'darwin'), false);
   assert.equal(needsWriterStaging('/Users/owner/Documents-old/a', home, 'darwin'), false);
   assert.equal(needsWriterStaging('/Users/owner/Documents/a', home, 'linux'), false);
+});
+
+test('staging cannot move or overwrite another draft through linked directories or files', async t => {
+  const root = await mkdtemp(join(tmpdir(),'staging-boundary-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const previous=process.env.PERPETUA_WRITER_STAGING;
+  process.env.PERPETUA_WRITER_STAGING=join(root,'staging');
+  t.after(()=>{ if(previous===undefined) delete process.env.PERPETUA_WRITER_STAGING; else process.env.PERPETUA_WRITER_STAGING=previous; });
+  for (const kind of ['staged folder','target folder','target file','staged file']) await t.test(kind,async()=>{
+    const article=join(root,kind,'a'), sibling=join(root,kind,'b');
+    await mkdir(article,{recursive:true});
+    await mkdir(sibling);
+    const staging=prepareWriterStaging(article);
+    const secret=join(sibling,'sibling.md'), from=join(staging,'sources','sibling.md'), to=join(article,'sources','sibling.md');
+    await writeFile(secret,'other ticket');
+    if(kind==='staged folder') {
+      await rm(join(staging,'sources'),{recursive:true});
+      await symlink(sibling,join(staging,'sources'));
+    } else if(kind==='staged file') await link(secret,from);
+    else await writeFile(from,'my ticket');
+    if(kind==='target folder') await symlink(sibling,join(article,'sources'));
+    if(kind==='target file') { await mkdir(join(article,'sources')); await link(secret,to); }
+    assert.equal(importWriterStaging(article),0);
+    assert.equal(await readFile(secret,'utf8'),'other ticket');
+    if(kind.startsWith('staged')) await assert.rejects(readFile(to),{code:'ENOENT'});
+    else assert.equal(await readFile(from,'utf8'),'my ticket');
+  });
 });

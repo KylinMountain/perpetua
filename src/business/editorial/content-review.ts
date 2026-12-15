@@ -1,5 +1,6 @@
+import { draftRoot } from './draft-files.js';
 import { createHash } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { z } from 'zod';
@@ -59,10 +60,11 @@ type FileMetadata = Awaited<ReturnType<typeof lstat>>;
 
 async function regularFile(root: string, name: string): Promise<{ path: string; metadata: FileMetadata }> {
   const path = join(root, name);
+  if (!path.startsWith(root + sep)) throw new ReviewMaterialError('outside_directory', '审稿材料超出稿件目录：' + name);
   const metadata = await lstat(path);
-  if (!metadata.isFile() || metadata.isSymbolicLink())
-    throw new ReviewMaterialError('not_a_file', '审稿材料必须是普通文件：' + name);
-  if (!(await realpath(path)).startsWith(root + sep))
+  if (!metadata.isFile() || metadata.nlink !== 1)
+    throw new ReviewMaterialError('not_a_file', '审稿材料必须是本篇独立的普通文件，不能使用链接：' + name);
+  if (await realpath(path) !== path)
     throw new ReviewMaterialError('outside_directory', '审稿材料超出稿件目录：' + name);
   return { path, metadata };
 }
@@ -73,16 +75,22 @@ async function fingerprint(path: string) {
   const before = await lstat(path);
   const hash = createHash('sha256');
   let size = 0, hasText = false;
-  for await (const chunk of createReadStream(path)) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    hash.update(buffer);
-    size += buffer.length;
-    if (!hasText) for (const byte of buffer) {
-      if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x0b && byte !== 0x0c) { hasText = true; break; }
+  const handle = await open(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.ino !== before.ino || info.dev !== before.dev)
+      throw new ReviewMaterialError('not_a_file', '审稿材料不能使用链接。');
+    for await (const chunk of handle.createReadStream({autoClose:false})) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buffer);
+      size += buffer.length;
+      if (!hasText) for (const byte of buffer) {
+        if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x0b && byte !== 0x0c) { hasText = true; break; }
+      }
     }
-  }
+  } finally { await handle.close(); }
   const after = await lstat(path);
-  if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || size !== Number(after.size))
+  if (before.ino !== after.ino || before.dev !== after.dev || after.nlink !== 1 || before.size !== after.size || before.mtimeMs !== after.mtimeMs || size !== Number(after.size))
     throw new ReviewMaterialError('changed_while_reading', '审稿材料在读取校验值时发生变化，请稍后重试：' + path);
   return { digest: hash.digest('hex'), size, mtimeMs: Number(after.mtimeMs), hasText };
 }
@@ -118,7 +126,9 @@ export function hasSameEditorialContent(previous: unknown, current: FrozenConten
 // The review identity covers Markdown and source snapshots only. The renderer's output and
 // upload digest belong to the separately approved publication handoff, never this snapshot.
 export async function freezeContent(directory: string, title: string, topic: FrozenContent['topic']): Promise<FrozenContent> {
-  const root = await realpath(directory);
+  let root: string;
+  try { root = draftRoot(directory); }
+  catch { throw new ReviewMaterialError('not_a_file', '稿件目录不可用或使用了符号链接。'); }
   const markdown = await reference(root, 'final.md');
   if (!markdown.hasText) throw new ReviewMaterialError('empty_draft', '稿件为空：final.md 里没有可审的内容，先让写稿会话把正文写进去。');
   const found: Array<{ path: string; size: number }> = [];
@@ -136,7 +146,10 @@ export async function freezeContent(directory: string, title: string, topic: Fro
       const path = name + '/' + child.name;
       if (child.isDirectory()) await walk(path, depth + 1);
       else if (child.isFile() && !/^final(?:[.]wx)?[.]html?$/i.test(child.name) && /\.(md|txt|json|html?)$/i.test(child.name)) {
-        found.push({ path, size: (await lstat(join(root, path))).size });
+        // Even omitted sources are named in the prompt as files a reviewer may open.
+        const info = await lstat(join(root, path));
+        if (!info.isFile() || info.nlink !== 1) throw new ReviewMaterialError('not_a_file','来源快照不能使用链接：' + path);
+        found.push({ path, size: info.size });
         if (found.length > 10 * maxSources) throw new ReviewMaterialError('sources_too_many',
           `来源目录里的文本材料太多（超过 ${10 * maxSources} 份）：把用不上的来源删掉或合并后再发起审稿。`);
       }
@@ -193,13 +206,13 @@ export async function verifyFrozenContent(frozen: FrozenContent): Promise<Review
         detail: (error as NodeJS.ErrnoException).code === 'ENOENT' ? '文件已不存在' : '无法访问文件' });
       return;
     }
-    if (!metadata.isFile() || metadata.isSymbolicLink()) {
+    if (!metadata.isFile() || metadata.nlink !== 1) {
       problems.push({ path: file.path, absolutePath: file.absolutePath, kind: 'not_a_file', detail: '已不是普通文件' });
       return;
     }
     try {
       const canonical = await realpath(file.absolutePath);
-      if (!canonical.startsWith(frozen.access.root + sep)) {
+      if (!canonical.startsWith(frozen.access.root + sep) || canonical !== file.absolutePath) {
         problems.push({ path: file.path, absolutePath: file.absolutePath, kind: 'outside_directory', detail: '已越出稿件目录' });
         return;
       }
@@ -225,6 +238,11 @@ export async function verifyFrozenContent(frozen: FrozenContent): Promise<Review
   // Older persisted snapshots included HTML; keep verifying that historical scope exactly.
   if (frozen.html) await check(frozen.html);
   for (const source of frozen.sources) await check(source);
+  for (const source of frozen.omittedSources ?? []) {
+    try { await regularFile(frozen.access.root,source.path); }
+    catch { problems.push({path:source.path,absolutePath:join(frozen.access.root,source.path),kind:'not_a_file',
+      detail:'材料路径不可用或已不是本篇独立的普通文件'}); }
+  }
   return problems;
 }
 
@@ -437,7 +455,7 @@ async function readExactReviewFile(root: string, file: ReferencedFile): Promise<
   const handle = await open(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const metadata = await handle.stat();
-    if (!metadata.isFile() || metadata.size !== file.size) throw new ReviewMaterialError('changed_while_reading','冻结材料已变化：' + file.path);
+    if (!metadata.isFile() || metadata.nlink !== 1 || metadata.size !== file.size) throw new ReviewMaterialError('changed_while_reading','冻结材料已变化：' + file.path);
     const bytes = Buffer.alloc(file.size + 1);
     let count = 0;
     while (count < bytes.length) {
@@ -466,6 +484,7 @@ export async function contentReviewPrompt(frozen: FrozenContent, reviewId: strin
     text:cleanEvidenceText(await readExactReviewFile(frozen.access.root,frozen.markdown),true) };
   const sources = [];
   const omittedSources = [...(frozen.omittedSources ?? [])];
+  for (const source of omittedSources) await regularFile(frozen.access.root,source.path);
   let inlineSources = 0;
   let total = Buffer.byteLength(markdown.text);
   if (total > maxReviewTextBytes) throw new ReviewMaterialError('text_package_limit','正文超过审稿输入上限（512 KB），没有发给审稿人。');

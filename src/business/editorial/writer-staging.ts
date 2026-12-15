@@ -1,3 +1,4 @@
+import { draftRoot } from './draft-files.js';
 import { createHash } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -40,7 +41,10 @@ export function writerStagingDirectory(articleDirectory: string) {
 
 export function prepareWriterStaging(articleDirectory: string) {
   const root = writerStagingDirectory(articleDirectory);
-  for (const folder of folders) mkdirSync(join(root, folder), { recursive: true, mode: 0o700 });
+  for (const path of [stagingRoot(), root, ...folders.map(name => join(root, name))]) {
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    if (!lstatSync(path).isDirectory()) throw new Error('暂存目录不能使用符号链接。');
+  }
   return root;
 }
 
@@ -55,8 +59,15 @@ export function writerStagingNote(articleDirectory: string) {
 /** Move staged shots/sources into the article folder. Regular files only; the newest staged copy wins. */
 export function importWriterStaging(articleDirectory: string) {
   const root = writerStagingDirectory(articleDirectory);
+  if (!lstatSync(stagingRoot(),{throwIfNoEntry:false})?.isDirectory()
+    || !lstatSync(root,{throwIfNoEntry:false})?.isDirectory()) return 0;
+  const article = draftRoot(articleDirectory);
   let moved = 0;
   for (const folder of folders) {
+    if (!lstatSync(join(root,folder),{throwIfNoEntry:false})?.isDirectory()) continue;
+    const destination = join(article,folder);
+    const targetDirectory = lstatSync(destination,{throwIfNoEntry:false});
+    if (targetDirectory && !targetDirectory.isDirectory()) continue;
     let names: string[];
     try { names = readdirSync(join(root, folder)); } catch { continue; }
     for (const name of names.sort()) {
@@ -64,11 +75,12 @@ export function importWriterStaging(articleDirectory: string) {
       if (!safeName.test(name)) continue;
       const source = join(root, folder, name);
       const info = lstatSync(source, { throwIfNoEntry: false });
-      if (!info?.isFile() || info.size === 0 || info.size > maxBytes) continue;
-      const target = join(articleDirectory, folder, name);
-      mkdirSync(join(articleDirectory, folder), { recursive: true });
+      if (!info?.isFile() || info.nlink !== 1 || info.size === 0 || info.size > maxBytes) continue;
+      const target = join(destination, name);
+      mkdirSync(destination, { recursive: true });
+      if (!lstatSync(destination).isDirectory()) continue;
       const existing = lstatSync(target, { throwIfNoEntry: false });
-      if (existing && !existing.isFile()) continue;
+      if (existing && (!existing.isFile() || existing.nlink !== 1)) continue;
       if (!existing || existing.size !== info.size || !readFileSync(target).equals(readFileSync(source))) copyFileSync(source, target);
       unlinkSync(source);
       moved++;

@@ -1,3 +1,4 @@
+import { draftRoot } from './draft-files.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -15,7 +16,7 @@ const textLimit = 1024 * 1024;
 
 async function localFile(root: string, name: string, maximum: number) {
   const path = join(root, name), info = await lstat(path);
-  if (!info.isFile() || !info.size || info.size > maximum || await realpath(path) !== path) throw new Error('稿件文件不可用。');
+  if (!info.isFile() || info.nlink !== 1 || !info.size || info.size > maximum || await realpath(path) !== path) throw new Error('稿件文件不可用。');
   return { path, info };
 }
 
@@ -23,7 +24,7 @@ async function localFile(root: string, name: string, maximum: number) {
 // not just a timestamp (in particular after restore/sync operations that preserve times).
 export async function currentWechatLayout(directory: string, markdown: string) {
   try {
-    const root = await realpath(directory);
+    const root = draftRoot(directory);
     const [source, layout] = await Promise.all([
       localFile(root, 'final.md', textLimit), localFile(root, 'final.wx.html', htmlLimit),
     ]);
@@ -37,7 +38,7 @@ export async function currentWechatLayout(directory: string, markdown: string) {
 // Only explicit preview or preparation calls this. Rendering never loads images, runs a model,
 // or changes the source; the preview and uploader already handle relative image references.
 export async function prepareWechatLayout(directory: string, stillCurrent: () => boolean) {
-  const root = await realpath(directory);
+  const root = draftRoot(directory);
   const source = await localFile(root, 'final.md', textLimit);
   const text = await readFile(source.path, 'utf8');
   if (!text.trim() || !stillCurrent()) throw new Error('当前稿件不能排版。');

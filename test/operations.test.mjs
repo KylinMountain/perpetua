@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -5112,4 +5112,206 @@ for(const rewrite of [false,true]) test('independent scheduled writers overlap i
     assert.equal(operations.overview().jobs.find(job=>job.draftId===ids[1]).state,'complete');
     assert.equal(operations.activeDrafts.size,1);
   } finally { gate.resolve(); await first; }
+});
+
+test('an old review request cannot replace a source rewrite while the frozen package is being read', async t => {
+  const {operations, writes} = await setup(t);
+  const {draftId} = operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/race']});
+  await operations.writeChosenDrafts();
+  const review = operations.requestReview({draftId});
+  assert.equal(operations.rewriteDraft({draftId, expectedRevision:0}).ok,true);
+  assert.deepEqual(await review, {status:'denied',reason:'draft_version_changed'});
+  assert.equal(operations.draftLifecycle(draftId).job.stage,'write');
+  await operations.writeChosenDrafts();
+  assert.equal(writes.length,2);
+  assert.match(writes[1].prompt,/从原始材料重写/);
+});
+
+test('linked manuscripts from a sibling are not sent to a reviewer or revision writer',async t=>{
+  for(const kind of ['root','manuscript','source']) await t.test(kind,async t=>{
+    const {operations,writes,reviews} = await setup(t);
+    const make = async name => {
+      const {draftId} = operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/'+name]});
+      await operations.writeChosenDrafts();
+      return {draftId,dir:writes.at(-1).directory};
+    };
+    const a=await make('a'), b=await make('b');
+    if(kind==='root') {
+      await rm(a.dir,{recursive:true});
+      await symlink(b.dir,a.dir);
+    } else {
+      const file=join(a.dir,kind==='source'?'sources/other.md':'final.md');
+      if(kind==='manuscript') await rm(file);
+      await link(join(b.dir,'final.md'),file);
+    }
+    const review=await operations.requestReview({draftId:a.draftId});
+    assert.equal(review.status,'denied');
+    assert.equal(reviews.length,0);
+    assert.equal(operations.reviseDraft({draftId:a.draftId,note:'只改自己的标题'}),true);
+    await operations.writeChosenDrafts();
+    assert.equal(writes.length,2,'do not start a writer on a linked manuscript');
+    assert.equal(operations.draftLifecycle(a.draftId).job.state,'blocked');
+    assert.equal(await readFile(join(b.dir,'final.md'),'utf8'),'# 稿件 2');
+  });
+});
+
+test('control rewrite → overlapping DSH writers → review → revision keep two article lineages separate',async t=>{
+  const dsh={kind:'dsh',bin:'/fixture/dsh'}, calls=[], entered=Promise.withResolvers(), release=Promise.withResolvers();
+  const {operations,command,config,clock,kernel}=await setup(t,{workspaceRegistry:true,writer:dsh,reviewer:dsh,sources:false,
+    runWriter:async(agent,directory,prompt,_signal,_record,turn)=>{
+      const key=prompt.includes('/case-alfa')?'alfa':'bravo';
+      const phase=prompt.includes('从原始材料重写')?'rewrite':prompt.includes('以现有 final.md')?'edit':'old';
+      const call={key,directory,phase,prompt,title:turn.title,cwd:turn.cwd,sessionId:turn.sessionId};
+      calls.push(call);
+      nativeReceipt(agent,turn,turn.sessionId ?? phase+'-'+key);
+      if(phase==='rewrite' && calls.length===3){ entered.resolve(); await release.promise; }
+      if(phase!=='edit'){
+        await mkdir(join(directory,'sources'));
+        await writeFile(join(directory,'sources','source.md'),phase+'-source-'+key);
+        await mkdir(join(directory,'shots'));
+        await writeFile(join(directory,'shots','photo.png'),phase+'-picture-'+key);
+      }
+      await writeFile(join(directory,'final.md'),'# '+phase+'-body-'+key+'\n![配图](shots/photo.png)\n');
+      return '{}';
+    },
+    runReviewer:async(agent,prompt,_signal,_record,turn)=>{
+      const frozen=reviewPackage(prompt);
+      const key=frozen.title.endsWith('alfa')?'alfa':'bravo';
+      const source=frozen.sources[0].file;
+      calls.push({key,phase:'review',prompt,title:turn.title,cwd:turn.cwd,sessionId:turn.sessionId,
+        source,content:await readFile(source,'utf8')});
+      nativeReceipt(agent,turn,'review-'+key);
+      return reviewResult(frozen,'## 审稿报告\n\n- FIX-'+key+'：新稿正文的第一句可以再短一点，结尾可以保留。');
+    }});
+  command('ActivateCharter',{purpose:'Two articles',reportIntervalMs:60000});
+  command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}});
+  const server=controlServer(kernel,{ownerId:'owner',token:'isolated',operations});
+  server.listen(0,'127.0.0.1'); await once(server,'listening'); t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const post=async(route,body)=>{
+    const res=await fetch('http://127.0.0.1:'+server.address().port+'/v1/operations/'+route,{method:'POST',
+      headers:{Authorization:'Bearer isolated','Content-Type':'application/json'},body:JSON.stringify(body)});
+    const result=await res.json();
+    assert.equal(res.status,200,JSON.stringify(result));
+    return result;
+  };
+  const drafts=[];
+  for(const key of ['alfa','bravo']){
+    const draft=operations.startDraftFromLinks({projectId:'wechat',title:'OLD-TITLE-'+key,angle:'OLD-ANGLE-'+key,
+      note:'OLD-INSTRUCTION-'+key,urls:['https://example.test/case-'+key]});
+    await operations.writeChosenDrafts();
+    drafts.push({...draft,key,old:calls.at(-1).directory});
+  }
+  for(const role of ['editor','reviewer']){
+    const employeeId=operations.team.resolveRecipient({role}).employeeId;
+    assert.equal(operations.team.memories.record({employeeId,projectId:'wechat',sourceRef:'other-draft',
+      sourceDigest:'a'.repeat(64),validUntil:clock.value+86_400_000,text:'OLD-MEMORY-of-another-ticket'}).status,'recorded');
+  }
+  for(const draft of drafts) await post('rewrite-draft',{draftId:draft.ticketKey,expectedRevision:0,note:'NEW-REQUEST-'+draft.key});
+  const step=()=>operations.writeChosenDrafts(undefined,{separateRecoveryAndReview:true});
+  const first=step();
+  try {
+    await Promise.race([entered.promise,first.then(()=>assert.fail('rewrite did not start'))]);
+    assert.equal(await step(),true);
+    assert.equal(calls.length,4);
+  } finally { release.resolve(); await first; }
+  for(const _ of drafts) assert.equal(await step(),true);
+  const root=config.workspaces.projectDirectory('wechat').path;
+  for(const {draftId,key,old} of drafts){
+    const directory=operations.draftLifecycle(draftId).draft.directory;
+    assert.notEqual(directory,old);
+    assert.equal((await post('review',{draftId})).status,'queued');
+    await operations.writeChosenDrafts();
+    assert.equal(operations.draftLifecycle(draftId).review?.state,'passed');
+    assert.equal(operations.reviseDraft({draftId,note:'EDIT-'+key}),true);
+    await operations.writeChosenDrafts();
+    const [writer,review,edit]=calls.filter(c=>c.key===key && c.phase!=='old');
+    assert.deepEqual([writer.phase,review.phase,edit.phase],['rewrite','review','edit']);
+    assert.deepEqual([writer.sessionId,review.sessionId],[null,null]);
+    assert.equal(review.source,join(directory,'sources','source.md'));
+    assert.equal(review.content,'rewrite-source-'+key);
+    assert.ok(review.prompt.includes('rewrite-body-'+key));
+    assert.ok(edit.prompt.includes('FIX-'+key) && edit.prompt.includes('rewrite-body-'+key));
+    assert.ok(writer.prompt.includes('NEW-REQUEST-'+key));
+    assert.ok(review.prompt.includes('NEW-REQUEST-'+key));
+    assert.ok(writer.prompt.includes(relative(root,directory)));
+    const records=config.workspaces.artifacts({taskRef:'draft:'+draftId})
+      .filter(a=>/\/(?:input\.json|prompt\.txt)$/.test(a.relativePath) && !a.relativePath.includes('/writer-0-'))
+      .map(a=>config.workspaces.readArtifact(a.id).content);
+    assert.equal(records.length,6,'each of rewrite, review, revision stores prompt and context');
+    for(const record of records) {
+      assert.doesNotMatch(record,/OLD-|old-body-|old-source-/);
+      assert.ok(!record.includes(old));
+      assert.ok(!record.includes(key==='alfa'?'bravo':'alfa'));
+    }
+    for(const c of [writer,review,edit]){
+      assert.equal(c.cwd,root);
+      assert.ok(records.includes(c.prompt),'the actual adapter prompt was recorded');
+      assert.ok(c.prompt.includes('https://example.test/case-'+key));
+      assert.doesNotMatch(c.title+' '+c.prompt,/OLD-|old-body-|old-source-/);
+      assert.ok(!c.prompt.includes(old));
+      assert.ok(!c.prompt.includes(key==='alfa'?'bravo':'alfa'));
+    }
+    assert.equal(await readFile(join(old,'final.md'),'utf8'),'# old-body-'+key+'\n![配图](shots/photo.png)\n');
+    assert.equal(await readFile(join(directory,'final.md'),'utf8'),'# edit-body-'+key+'\n![配图](shots/photo.png)\n');
+    assert.equal(await readFile(join(directory,'shots','photo.png'),'utf8'),'rewrite-picture-'+key);
+    assert.equal(await readFile(join(old,'shots','photo.png'),'utf8'),'old-picture-'+key);
+  }
+  await assert.rejects(readFile(join(root,'final.md')),{code:'ENOENT'});
+});
+
+test('a pre-populated rewrite folder cannot be passed to a writer or recovered as a new delivery',async t=>{
+  const {operations,writes}=await setup(t);
+  const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/original']});
+  await operations.writeChosenDrafts();
+  assert.equal(operations.rewriteDraft({draftId}).ok,true);
+  const directory=operations.draftLifecycle(draftId).draft.directory;
+  await mkdir(directory);
+  await writeFile(join(directory,'final.md'),'# Other ticket');
+  await writeFile(join(directory,'final.wx.html'),'<h1>Other ticket</h1>');
+  await operations.writeChosenDrafts();
+  assert.equal(operations.draftLifecycle(draftId).job.state,'blocked');
+  assert.equal(writes.length,1);
+  assert.equal((await operations.requestReview({draftId})).status,'denied');
+  assert.equal(operations.retryDraft(draftId,true),false);
+  assert.equal(await readFile(join(directory,'final.md'),'utf8'),'# Other ticket');
+});
+
+test('original dictation survives source rewrite, review and a local revision without requiring a URL',async t=>{
+  const {operations,writes,reviews}=await setup(t,{sources:false});
+  const note='这是我的原创口述，亲身试了三次以后才写下来的。';
+  const {draftId}=operations.startDraftFromLinks({projectId:'wechat',note});
+  await operations.writeChosenDrafts();
+  assert.equal(operations.rewriteDraft({draftId,note:'先说结论'}).ok,true);
+  await operations.writeChosenDrafts();
+  assert.ok(writes[1].prompt.includes(note));
+  assert.equal((await operations.requestReview({draftId})).status,'queued');
+  await operations.writeChosenDrafts();
+  assert.equal(reviews[0].topic.ownerBrief,note);
+  assert.equal(reviews[0].topic.angle,'先说结论');
+  assert.equal(operations.reviseDraft({draftId,note:'精简结尾'}),true);
+  await operations.writeChosenDrafts();
+  assert.ok(writes[2].prompt.includes(note));
+  assert.ok(writes[2].prompt.includes('精简结尾'));
+});
+
+test('an interrupted writer never archives a sibling hard link as its own draft',async t=>{
+  let sibling;
+  const {operations,command,config}=await setup(t,{workspaceRegistry:true,sources:false,
+    runWriter:async(agent,directory,_prompt,_signal,_record,turn)=>{
+      nativeReceipt(agent,turn,sibling?'broken-writer':'healthy-writer');
+      const file=join(directory,'final.md');
+      if(!sibling){ sibling=file; await writeFile(file,'# Other ticket'); return '{}'; }
+      await link(sibling,file);
+      throw new Error('interrupted after linking a sibling');
+    }});
+  command('ActivateCharter',{purpose:'Two articles',reportIntervalMs:60000});
+  command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}});
+  operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/healthy']});
+  await operations.writeChosenDrafts();
+  const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/interrupted']});
+  await operations.writeChosenDrafts();
+  assert.equal(operations.draftLifecycle(draftId).job.state,'blocked');
+  assert.equal(await operations.draftText(draftId),undefined);
+  assert.equal(config.workspaces.artifacts({taskRef:'draft:'+draftId}).some(a=>a.relativePath.endsWith('/files/final.md')),false);
+  assert.equal(await readFile(sibling,'utf8'),'# Other ticket');
 });
